@@ -1,6 +1,6 @@
 ; Script generated for LocalShot Professional Installer
 #define MyAppName "LocalShot"
-#define MyAppVersion "0.1.7"
+#define MyAppVersion "0.1.8"
 #define MyAppPublisher "LocalShot Team"
 #define MyAppURL "https://github.com/abdurashid-juraev/Localshot"
 #define MyAppExeName "localshot.exe"
