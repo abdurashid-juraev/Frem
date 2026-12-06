@@ -79,6 +79,13 @@ if (-not (Test-Path $installDir)) {
 $destExe  = Join-Path $installDir "localshot.exe"
 $destIcon = Join-Path $installDir "icon.ico"
 
+# Stop running daemon gracefully before replacing localshot.exe
+if (Test-Path $destExe) {
+    try { & $destExe --quit | Out-Null } catch {}
+    Start-Sleep -Milliseconds 350
+    Get-Process -Name "localshot" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host "[*] Fayllar $installDir papkasiga ko'chirilmoqda..." -ForegroundColor Cyan
 Copy-Item -Path $sourceExe -Destination $destExe -Force
 if (Test-Path $iconSource) {
@@ -105,8 +112,8 @@ function Create-LauncherShortcut {
     } else {
         $shortcut.IconLocation = "$TargetPath,0"
     }
-    # Hotkey: Ctrl+Alt+S (Ixtiyoriy, qulay skrinshot olish uchun)
-    $shortcut.Hotkey = "CTRL+ALT+S"
+    # Global Ctrl+Alt+S is registered natively by the LocalShot daemon; do not assign
+    # a Windows Explorer .lnk Hotkey here or Explorer will steal Ctrl+Alt+S from the daemon.
     $shortcut.Save()
 }
 

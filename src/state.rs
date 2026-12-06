@@ -55,6 +55,9 @@ impl SelectionRect {
 pub struct AppState {
     /// Pristine desktop capture untouched in RAM
     pub raw_base: RgbaImage,
+    /// Physical desktop origin of the captured monitor (can be negative on multi-monitor setups)
+    pub monitor_x: i32,
+    pub monitor_y: i32,
     /// Cached base including all committed annotations (allocated lazily on first annotation)
     pub composited_cache: Option<RgbaImage>,
     /// Incremental bounding-box preview buffer for O(1) Pen/Marker mouse-move rendering
@@ -110,6 +113,8 @@ impl AppState {
     pub fn new(frame: CapturedFrame) -> Self {
         Self {
             raw_base: frame.raw_image,
+            monitor_x: frame.x,
+            monitor_y: frame.y,
             composited_cache: None,
             incremental_preview: None,
             annotations: Vec::new(),

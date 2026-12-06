@@ -9,7 +9,7 @@ Type=Application
 Categories=Utility;
 Keywords=screenshot;capture;lightshot;localshot;screen;snip;
 StartupNotify=false
-StartupWMClass=localshot-overlay
+StartupWMClass=localshot
 Actions=Area;Full;
 
 [Desktop Action Area]

@@ -2,23 +2,29 @@
 // Item 7: deny unwrap_used for all non-test code.
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
+mod cli;
 mod clipboard;
 mod keyboard;
 
+use cli::{parse_cli_args, spawn_detached_daemon_and_send, CliAction};
 use clipboard::{ClipboardService, SystemClipboard};
 use image::RgbaImage;
+#[cfg(target_os = "windows")]
+use localshot::windows_platform;
 use localshot::{
-    capture::{self, HardwareScreenCapturer, ScreenCapturer},
-    config, coord,
+    capture, config, coord,
     daemon::{self, DaemonInitResult, IpcCommand},
     draw::{self, Tool},
+    geometry,
     interaction::{self, SelectionMachine},
     linux_desktop,
+    recorder::{self, RecorderController, RecordingRegion},
     state::{AppState, SelectionRect},
     updater,
 };
 use parking_lot::Mutex;
 use rfd::{MessageButtons, MessageDialog, MessageLevel};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{PhysicalPosition, PhysicalSize};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -31,63 +37,17 @@ mod ui {
 }
 use ui::*;
 
-#[cfg(target_os = "windows")]
-fn setup_windows_overlay() {
-    use std::ffi::c_void;
-
-    extern "system" {
-        fn GetCurrentThreadId() -> u32;
-        fn EnumThreadWindows(
-            dwThreadId: u32,
-            lpfn: Option<unsafe extern "system" fn(*mut c_void, isize) -> i32>,
-            lParam: isize,
-        ) -> i32;
-        fn GetWindowLongPtrW(hWnd: *mut c_void, nIndex: i32) -> isize;
-        fn SetWindowLongPtrW(hWnd: *mut c_void, nIndex: i32, dwNewLong: isize) -> isize;
-        fn GetForegroundWindow() -> *mut c_void;
-        fn GetWindowThreadProcessId(hWnd: *mut c_void, lpdwProcessId: *mut u32) -> u32;
-        fn AttachThreadInput(idAttach: u32, idAttachTo: u32, fAttach: i32) -> i32;
-        fn SetForegroundWindow(hWnd: *mut c_void) -> i32;
-        fn SetFocus(hWnd: *mut c_void) -> *mut c_void;
-    }
-
-    unsafe extern "system" fn enum_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
-        let target = &mut *(lparam as *mut *mut c_void);
-        *target = hwnd;
-        0
-    }
-
-    let mut hwnd: *mut c_void = std::ptr::null_mut();
-    let thread_id = unsafe { GetCurrentThreadId() };
-    unsafe {
-        EnumThreadWindows(thread_id, Some(enum_proc), &mut hwnd as *mut _ as isize);
-    }
-
-    if !hwnd.is_null() {
-        const GWL_EXSTYLE: i32 = -20;
-        const WS_EX_TOOLWINDOW: isize = 0x00000080;
-        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_TOOLWINDOW);
+/// Cross-platform helper to reset any active OS cutout region on the overlay window.
+fn clear_platform_overlay_cutout(screen_w: u32, screen_h: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        if !linux_desktop::is_wayland_session() && screen_w > 0 && screen_h > 0 {
+            linux_desktop::clear_x11_overlay_cutout(screen_w, screen_h);
         }
-
-        let foreground_hwnd = unsafe { GetForegroundWindow() };
-        let foreground_thread =
-            unsafe { GetWindowThreadProcessId(foreground_hwnd, std::ptr::null_mut()) };
-
-        if foreground_thread != 0 && foreground_thread != thread_id {
-            unsafe {
-                AttachThreadInput(thread_id, foreground_thread, 1);
-                SetForegroundWindow(hwnd);
-                SetFocus(hwnd);
-                AttachThreadInput(thread_id, foreground_thread, 0);
-            }
-        } else {
-            unsafe {
-                SetForegroundWindow(hwnd);
-                SetFocus(hwnd);
-            }
-        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (screen_w, screen_h);
     }
 }
 
@@ -156,9 +116,32 @@ fn sync_overlay(overlay_weak: &slint::Weak<OverlayWindow>, img: &RgbaImage) {
     overlay.set_bg_tiles(slint::ModelRc::new(slint::VecModel::from(tiles)));
 }
 
+/// Configures the winit backend on Linux so every Slint window advertises
+/// `app_id = "localshot"` / `WM_CLASS = "localshot"` matching `localshot.desktop`,
+/// preventing GNOME Shell from showing an "Unknown" icon in the taskbar.
+#[cfg(target_os = "linux")]
+fn init_linux_winit_app_id(software_renderer: bool) {
+    use slint::winit_030::winit::platform::wayland::WindowAttributesExtWayland;
+    use slint::winit_030::winit::platform::x11::WindowAttributesExtX11;
+
+    let mut selector = slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .with_winit_window_attributes_hook(|attrs| {
+            let attrs = WindowAttributesExtWayland::with_name(attrs, "localshot", "localshot");
+            WindowAttributesExtX11::with_name(attrs, "localshot", "localshot")
+        });
+    if software_renderer {
+        selector = selector.renderer_name("software".into());
+    }
+    let _ = selector.select();
+}
+
 /// Creates the Slint overlay window with automatic fallback to the software renderer
 /// if the default GL context cannot be created (VM, RDP, or old drivers).
 fn create_overlay_with_fallback() -> Result<OverlayWindow, slint::PlatformError> {
+    #[cfg(target_os = "linux")]
+    init_linux_winit_app_id(false);
+
     match OverlayWindow::new() {
         Ok(win) => Ok(win),
         Err(err) => {
@@ -166,6 +149,9 @@ fn create_overlay_with_fallback() -> Result<OverlayWindow, slint::PlatformError>
                 "LocalShot: Default renderer failed ({}), falling back to software renderer.",
                 err
             );
+            #[cfg(target_os = "linux")]
+            init_linux_winit_app_id(true);
+            #[cfg(not(target_os = "linux"))]
             let _ = slint::BackendSelector::new()
                 .renderer_name("software".into())
                 .select();
@@ -176,15 +162,7 @@ fn create_overlay_with_fallback() -> Result<OverlayWindow, slint::PlatformError>
 
 /// Reports current process RSS memory (best-effort) after dismissing buffers.
 fn report_memory_after_dismiss() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
-        unsafe {
-            malloc_trim(0);
-        }
-    }
+    recorder::trim_process_memory();
     #[cfg(target_os = "linux")]
     {
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
@@ -259,21 +237,32 @@ fn sync_selection_to_overlay(overlay: &OverlayWindow, state: &AppState) {
             w: lw,
             h: lh,
         };
-        let vert_size = (48.0, 492.0);
-        let horiz_size = (156.0, 46.0);
+        if overlay.get_overlay_mode() == OverlayMode::RecordSelect {
+            let (bx, by) = interaction::calculate_single_bar_position(
+                sel_logical,
+                screen_logical,
+                (320.0, 46.0),
+            );
+            overlay.set_horiz_toolbar_x(bx);
+            overlay.set_horiz_toolbar_y(by);
+            overlay.set_show_toolbars(true);
+        } else {
+            let vert_size = (48.0, 492.0);
+            let horiz_size = (200.0, 46.0);
 
-        let pos = interaction::calculate_toolbar_positions(
-            sel_logical,
-            screen_logical,
-            vert_size,
-            horiz_size,
-        );
+            let pos = interaction::calculate_toolbar_positions(
+                sel_logical,
+                screen_logical,
+                vert_size,
+                horiz_size,
+            );
 
-        overlay.set_vert_toolbar_x(pos.vert.0);
-        overlay.set_vert_toolbar_y(pos.vert.1);
-        overlay.set_horiz_toolbar_x(pos.horiz.0);
-        overlay.set_horiz_toolbar_y(pos.horiz.1);
-        overlay.set_show_toolbars(true);
+            overlay.set_vert_toolbar_x(pos.vert.0);
+            overlay.set_vert_toolbar_y(pos.vert.1);
+            overlay.set_horiz_toolbar_x(pos.horiz.0);
+            overlay.set_horiz_toolbar_y(pos.horiz.1);
+            overlay.set_show_toolbars(true);
+        }
     } else {
         overlay.set_show_toolbars(false);
     }
@@ -301,11 +290,14 @@ fn position_and_show_overlay(overlay: &OverlayWindow, x: i32, y: i32, width: u32
 
     if is_wayland {
         // Wayland xdg-toplevel does not support global positioning or always-on-top;
-        // fullscreen xdg-toplevel covers the active output.
-        window.set_fullscreen(true);
+        // show first so the surface maps cleanly, then enter fullscreen and request focus.
         if let Err(e) = overlay.show() {
             eprintln!("LocalShot: overlay show error: {}", e);
         }
+        window.set_fullscreen(true);
+        let _ = window.with_winit_window(|w| {
+            w.focus_window();
+        });
     } else {
         window.set_position(PhysicalPosition::new(x, y));
         window.set_size(PhysicalSize::new(width, height));
@@ -317,7 +309,7 @@ fn position_and_show_overlay(overlay: &OverlayWindow, x: i32, y: i32, width: u32
         window.set_size(PhysicalSize::new(width, height));
 
         #[cfg(target_os = "windows")]
-        setup_windows_overlay();
+        windows_platform::setup_overlay_window(overlay.window());
         #[cfg(target_os = "linux")]
         linux_desktop::setup_x11_overlay_window();
     }
@@ -329,25 +321,36 @@ fn should_retry_capture(is_wayland: bool) -> bool {
     !is_wayland
 }
 
-/// Captures the screen with retry + backoff (skipped on Wayland where portal
-/// permission dialogs can stay open for seconds), returning a user-friendly error on failure.
-fn capture_with_retry() -> Result<capture::CapturedFrame, String> {
-    let capturer = HardwareScreenCapturer;
+static CAPTURE_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct CaptureInProgressGuard;
+
+impl Drop for CaptureInProgressGuard {
+    fn drop(&mut self) {
+        CAPTURE_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Captures raw RGBA screen bytes with retry + backoff (1 gentle retry on Wayland
+/// for transient GNOME portal busy/cancel races; 2 retries on X11/Windows).
+fn capture_raw_with_retry() -> Result<capture::RawCapturedFrame, String> {
     #[cfg(target_os = "linux")]
     let is_wayland = linux_desktop::is_wayland_session();
     #[cfg(not(target_os = "linux"))]
     let is_wayland = false;
 
-    if !should_retry_capture(is_wayland) {
-        return capturer.capture().map_err(|e| e.to_string());
-    }
+    let backoffs: &[u64] = if should_retry_capture(is_wayland) {
+        &[100, 250]
+    } else {
+        // Single gentle retry on Wayland for transient portal key-grab contention.
+        &[220]
+    };
 
-    let backoffs = [100u64, 250u64];
     let mut last_err = String::new();
-
     for attempt in 0..=backoffs.len() {
-        match capturer.capture() {
-            Ok(frame) => return Ok(frame),
+        match capture::capture_raw_screen() {
+            Ok(raw) => return Ok(raw),
             Err(e) => {
                 last_err = e.to_string();
                 if let Some(&delay_ms) = backoffs.get(attempt) {
@@ -357,6 +360,11 @@ fn capture_with_retry() -> Result<capture::CapturedFrame, String> {
         }
     }
     Err(last_err)
+}
+
+/// Captures the screen with retry + backoff, returning a UI-ready `CapturedFrame`.
+fn capture_with_retry() -> Result<capture::CapturedFrame, String> {
+    Ok(capture::frame_from_raw(capture_raw_with_retry()?))
 }
 
 fn show_error_dialog(title: &str, message: &str) {
@@ -378,31 +386,7 @@ fn show_info_notification(title: &str, message: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let escaped_title = title.replace('\'', "''");
-        let escaped_msg = message.replace('\'', "''");
-        let script = format!(
-            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
-             $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-             $texts = $xml.GetElementsByTagName('text'); \
-             $texts.Item(0).AppendChild($xml.CreateTextNode('{}')) | Out-Null; \
-             $texts.Item(1).AppendChild($xml.CreateTextNode('{}')) | Out-Null; \
-             $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('LocalShot').Show($toast);",
-            escaped_title, escaped_msg
-        );
-        let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        windows_platform::show_balloon_notification(title, message);
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
@@ -459,151 +443,185 @@ fn install_panic_hook() {
     }));
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CliAction {
-    Area,
-    Full,
-    Daemon,
-    Quit,
-    CheckUpdates,
-    WaylandHelp,
-    Oneshot,
-}
-
-fn parse_cli_args<'a, I>(args: I) -> CliAction
-where
-    I: IntoIterator<Item = &'a str>,
-{
-    let mut action = CliAction::Area;
-    for arg in args {
-        match arg {
-            "--check-updates" | "--update" => return CliAction::CheckUpdates,
-            "--wayland-help" | "--shortcuts-help" => return CliAction::WaylandHelp,
-            "--quit" => return CliAction::Quit,
-            "--daemon" | "--background" => action = CliAction::Daemon,
-            "--full" => action = CliAction::Full,
-            "--oneshot" => action = CliAction::Oneshot,
-            "--area" => action = CliAction::Area,
-            _ => {}
-        }
-    }
-    action
-}
-
-fn spawn_detached_daemon_and_send(cmd: IpcCommand) -> Result<(), String> {
-    if daemon::send_ipc_command(cmd).is_ok() {
-        return Ok(());
-    }
-
-    let exe = std::env::current_exe().map_err(|e| format!("Failed to locate executable: {}", e))?;
-    let mut command = std::process::Command::new(exe);
-    command
-        .arg("--daemon")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    }
-
-    command
-        .spawn()
-        .map_err(|e| format!("Failed to start LocalShot daemon: {}", e))?;
-
-    for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        if daemon::send_ipc_command(cmd).is_ok() {
-            return Ok(());
-        }
-    }
-
-    Err("Timed out waiting for LocalShot daemon IPC socket".to_string())
-}
-
-/// Captures the screen, resets state and UI controls, then reveals the overlay window.
-/// If the overlay is already active, focuses the existing overlay without recapturing.
-fn perform_capture(overlay: &OverlayWindow, state_lock: &Arc<Mutex<Option<AppState>>>) -> bool {
-    if daemon::is_overlay_active() {
-        if let Err(e) = overlay.show() {
-            eprintln!("LocalShot: overlay focus error: {}", e);
-        }
-        #[cfg(target_os = "windows")]
-        setup_windows_overlay();
-        return true;
-    }
-
+/// Applies a freshly captured frame to `AppState` and reveals the overlay on the UI thread.
+fn apply_captured_frame(
+    overlay: &OverlayWindow,
+    state_lock: &Arc<Mutex<Option<AppState>>>,
+    frame: capture::CapturedFrame,
+    record_select_mode: bool,
+    perf_start: std::time::Instant,
+    capture_ms: f64,
+) {
     let perf_enabled = std::env::var_os("LOCALSHOT_PERF").is_some();
-    let perf_start = std::time::Instant::now();
+    let mode = if record_select_mode {
+        OverlayMode::RecordSelect
+    } else {
+        OverlayMode::Screenshot
+    };
 
+    let slint_img = frame.slint_image.clone();
+    let (x, y, w, h) = (frame.x, frame.y, frame.width, frame.height);
+    let mut guard = state_lock.lock();
+    if let Some(state) = guard.as_mut() {
+        state.reset(frame);
+    } else {
+        *guard = Some(AppState::new(frame));
+    }
+    drop(guard);
+
+    daemon::set_overlay_active(true);
+    clear_preview_layer(overlay);
+    overlay.set_overlay_mode(mode);
+    overlay.set_recording_fps(daemon::get_recording_fps().as_u32() as i32);
+    overlay.set_rec_is_finalizing(false);
+    overlay.set_rec_is_paused(false);
+    overlay.set_is_selecting(false);
+    overlay.set_has_selection(false);
+    overlay.set_show_toolbars(false);
+    overlay.set_sel_x(0.0);
+    overlay.set_sel_y(0.0);
+    overlay.set_sel_w(0.0);
+    overlay.set_sel_h(0.0);
+    overlay.set_dimension_text("".into());
+    overlay.set_active_tool(Tool::Select.as_str_id().into());
+    overlay.set_active_color_idx(0);
+    overlay.set_active_thickness(0);
+    overlay.set_text_font_size(config::TEXT_DEFAULT_SIZE as f32);
+    overlay.set_can_undo(false);
+    overlay.set_can_redo(false);
+    overlay.set_show_color_picker(false);
+    overlay.set_text_editing(false);
+    overlay.set_text_edit_value("".into());
+    overlay.set_active_draw_color(slint::Color::from_argb_u8(
+        255,
+        config::PALETTE[0].rgba[0],
+        config::PALETTE[0].rgba[1],
+        config::PALETTE[0].rgba[2],
+    ));
+    overlay.set_loupe_enabled(cfg!(feature = "loupe"));
+    overlay.set_loupe_visible(false);
+    overlay.set_cursor_name("crosshair".into());
+
+    // Position and show BEFORE tiled sync_overlay so scale_factor() reflects the target monitor's DPI.
+    if let Some(img) = slint_img {
+        overlay.set_bg_tiles(slint::ModelRc::default());
+        overlay.set_background_image(img);
+        position_and_show_overlay(overlay, x, y, w, h);
+    } else {
+        position_and_show_overlay(overlay, x, y, w, h);
+        let overlay_weak = overlay.as_weak();
+        let tiled_img = {
+            let guard = state_lock.lock();
+            guard.as_ref().map(|s| s.composited_image().clone())
+        };
+        if let Some(img) = tiled_img {
+            sync_overlay(&overlay_weak, &img);
+        }
+    }
+    clear_platform_overlay_cutout(w, h);
+    overlay.invoke_focus_key_handler();
+    if perf_enabled {
+        let total_ms = perf_start.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[PERF] capture_ms={:.2} overlay_ready_ms={:.2} size={}x{}",
+            capture_ms, total_ms, w, h
+        );
+    }
+}
+
+/// Starts screen capture on a background thread (never blocking the Slint/Wayland event loop)
+/// with an atomic guard so rapid PrtSc repeats cannot collide on the XDG Screenshot portal.
+fn trigger_capture_async(
+    overlay_weak: slint::Weak<OverlayWindow>,
+    state_lock: Arc<Mutex<Option<AppState>>>,
+    record_select_mode: bool,
+) {
+    if daemon::is_recording_active() {
+        return;
+    }
+    if daemon::is_overlay_active() {
+        let mode = if record_select_mode {
+            OverlayMode::RecordSelect
+        } else {
+            OverlayMode::Screenshot
+        };
+        let _ = overlay_weak.upgrade_in_event_loop(move |overlay| {
+            run_guarded("focus_existing_overlay", || {
+                overlay.set_overlay_mode(mode);
+                overlay.set_recording_fps(daemon::get_recording_fps().as_u32() as i32);
+                if let Some(state) = state_lock.lock().as_ref() {
+                    sync_selection_to_overlay(&overlay, state);
+                }
+                if let Err(e) = overlay.show() {
+                    eprintln!("LocalShot: overlay focus error: {}", e);
+                }
+                #[cfg(target_os = "windows")]
+                windows_platform::setup_overlay_window(overlay.window());
+            });
+        });
+        return;
+    }
+
+    if CAPTURE_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let _guard = CaptureInProgressGuard;
+        let perf_start = std::time::Instant::now();
+        let res = capture_raw_with_retry();
+        let capture_ms = perf_start.elapsed().as_secs_f64() * 1000.0;
+
+        let _ = overlay_weak.upgrade_in_event_loop(move |overlay| {
+            run_guarded("apply_async_capture", || {
+                if daemon::is_recording_active() {
+                    return;
+                }
+                match res {
+                    Ok(raw) => {
+                        let frame = capture::frame_from_raw(raw);
+                        apply_captured_frame(
+                            &overlay,
+                            &state_lock,
+                            frame,
+                            record_select_mode,
+                            perf_start,
+                            capture_ms,
+                        );
+                    }
+                    Err(e) => {
+                        show_error_dialog(
+                            "LocalShot — Capture Failed",
+                            &format!("Could not capture screen:\n{}", e),
+                        );
+                    }
+                }
+            });
+        });
+    });
+}
+
+/// Synchronous capture entry point used by `--oneshot` mode before entering the event loop.
+fn perform_capture(
+    overlay: &OverlayWindow,
+    state_lock: &Arc<Mutex<Option<AppState>>>,
+    record_select_mode: bool,
+) -> bool {
+    if daemon::is_recording_active() {
+        return false;
+    }
+    let perf_start = std::time::Instant::now();
     match capture_with_retry() {
         Ok(frame) => {
             let capture_ms = perf_start.elapsed().as_secs_f64() * 1000.0;
-            let slint_img = frame.slint_image.clone();
-            let (x, y, w, h) = (frame.x, frame.y, frame.width, frame.height);
-            let mut guard = state_lock.lock();
-            if let Some(state) = guard.as_mut() {
-                state.reset(frame);
-            } else {
-                *guard = Some(AppState::new(frame));
-            }
-            drop(guard);
-
-            daemon::set_overlay_active(true);
-            clear_preview_layer(overlay);
-            if let Some(img) = slint_img {
-                overlay.set_bg_tiles(slint::ModelRc::default());
-                overlay.set_background_image(img);
-            } else {
-                let overlay_weak = overlay.as_weak();
-                let tiled_img = {
-                    let guard = state_lock.lock();
-                    guard.as_ref().map(|s| s.composited_image().clone())
-                };
-                if let Some(img) = tiled_img {
-                    sync_overlay(&overlay_weak, &img);
-                }
-            }
-            overlay.set_is_selecting(false);
-            overlay.set_has_selection(false);
-            overlay.set_show_toolbars(false);
-            overlay.set_sel_x(0.0);
-            overlay.set_sel_y(0.0);
-            overlay.set_sel_w(0.0);
-            overlay.set_sel_h(0.0);
-            overlay.set_dimension_text("".into());
-            overlay.set_active_tool(Tool::Select.as_str_id().into());
-            overlay.set_active_color_idx(0);
-            overlay.set_active_thickness(0);
-            overlay.set_text_font_size(config::TEXT_DEFAULT_SIZE as f32);
-            overlay.set_can_undo(false);
-            overlay.set_can_redo(false);
-            overlay.set_show_color_picker(false);
-            overlay.set_text_editing(false);
-            overlay.set_text_edit_value("".into());
-            overlay.set_active_draw_color(slint::Color::from_argb_u8(
-                255,
-                config::PALETTE[0].rgba[0],
-                config::PALETTE[0].rgba[1],
-                config::PALETTE[0].rgba[2],
-            ));
-            overlay.set_loupe_enabled(cfg!(feature = "loupe"));
-            overlay.set_loupe_visible(false);
-            overlay.set_cursor_name("crosshair".into());
-
-            position_and_show_overlay(overlay, x, y, w, h);
-            overlay.invoke_focus_key_handler();
-            if perf_enabled {
-                let total_ms = perf_start.elapsed().as_secs_f64() * 1000.0;
-                eprintln!(
-                    "[PERF] capture_ms={:.2} overlay_ready_ms={:.2} size={}x{}",
-                    capture_ms, total_ms, w, h
-                );
-            }
+            apply_captured_frame(
+                overlay,
+                state_lock,
+                frame,
+                record_select_mode,
+                perf_start,
+                capture_ms,
+            );
             true
         }
         Err(e) => {
@@ -673,11 +691,14 @@ fn perform_full_capture() {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(target_os = "windows")]
+    windows_platform::harden_dll_search_order();
+
     install_panic_hook();
 
     #[cfg(target_os = "linux")]
     if std::env::var("WAYLAND_APP_ID").is_err() {
-        std::env::set_var("WAYLAND_APP_ID", "localshot-overlay");
+        std::env::set_var("WAYLAND_APP_ID", "localshot");
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -714,6 +735,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
+        CliAction::RecordArea => {
+            if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::RecordArea) {
+                show_error_dialog("LocalShot — Daemon Error", &e);
+            }
+            return Ok(());
+        }
+        CliAction::RecordFull => {
+            if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::RecordFull) {
+                show_error_dialog("LocalShot — Daemon Error", &e);
+            }
+            return Ok(());
+        }
+        CliAction::RecordPause => {
+            if let Err(e) = daemon::send_ipc_command(IpcCommand::RecordPause) {
+                eprintln!("LocalShot: Cannot pause recording ({}).", e);
+            }
+            return Ok(());
+        }
+        CliAction::RecordStop => {
+            if let Err(e) = daemon::send_ipc_command(IpcCommand::RecordStop) {
+                eprintln!("LocalShot: Cannot stop recording ({}).", e);
+            }
+            return Ok(());
+        }
+        CliAction::RecordCancel => {
+            if let Err(e) = daemon::send_ipc_command(IpcCommand::RecordCancel) {
+                eprintln!("LocalShot: Cannot cancel recording ({}).", e);
+            }
+            return Ok(());
+        }
         CliAction::Daemon | CliAction::Oneshot => {}
     }
 
@@ -732,6 +783,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(daemon::init_daemon())
     };
 
+    // Clean up orphaned temp recordings (>24h old) and leftover staged updates (>1h old).
+    let _ = recorder::cleanup_stale_temp_recordings(std::time::Duration::from_secs(24 * 3600));
+    let _ = updater::cleanup_stale_staged_updates(std::time::Duration::from_secs(3600));
+
     // Spawn non-blocking background auto-update check (respects 24h cooldown)
     updater::spawn_background_update_check();
 
@@ -739,43 +794,669 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state_lock: Arc<Mutex<Option<AppState>>> = Arc::new(Mutex::new(None));
     let last_save_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let pending_text_pos: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
+    let recorder_ctrl = Arc::new(RecorderController::new());
+    let active_cutout_screen: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
     let overlay_weak = overlay.as_weak();
 
-    // Setup global background daemon callbacks
-    if !is_oneshot {
-        {
-            let overlay_weak = overlay_weak.clone();
-            let state_lock = state_lock.clone();
-            daemon::set_capture_callback(move || {
-                let state_lock = state_lock.clone();
-                let _ = overlay_weak.upgrade_in_event_loop(move |overlay| {
-                    run_guarded("capture_callback", || {
-                        perform_capture(&overlay, &state_lock);
-                    });
+    std::thread_local! {
+        static RECORDING_UI_TIMER: std::cell::RefCell<Option<slint::Timer>> =
+            const { std::cell::RefCell::new(None) };
+        static ACTIVE_RECORDING_BAR: std::cell::RefCell<Option<RecordingBar>> =
+            const { std::cell::RefCell::new(None) };
+        static ACTIVE_RECORDING_BORDER: std::cell::RefCell<Option<RecordingBorderWindow>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    // Hide AND drop RecordingBar + RecordingBorderWindow + tear down any X11 cutout overlay
+    // so no surface or OS region ever lingers after recording stops/cancels.
+    let destroy_recording_ui = {
+        let overlay_weak = overlay_weak.clone();
+        let active_cutout_screen = active_cutout_screen.clone();
+        move || {
+            RECORDING_UI_TIMER.with(|cell| {
+                if let Some(t) = cell.borrow_mut().take() {
+                    t.stop();
+                }
+            });
+            ACTIVE_RECORDING_BAR.with(|cell| {
+                if let Some(bar) = cell.borrow_mut().take() {
+                    let _ = bar.hide();
+                    drop(bar);
+                }
+            });
+            ACTIVE_RECORDING_BORDER.with(|cell| {
+                if let Some(border) = cell.borrow_mut().take() {
+                    let _ = border.hide();
+                    drop(border);
+                }
+            });
+            let cutout_dims = active_cutout_screen.lock().take();
+            if let Some(ov) = overlay_weak.upgrade() {
+                if ov.get_overlay_mode() == OverlayMode::Recording || cutout_dims.is_some() {
+                    if let Some((sw, sh)) = cutout_dims {
+                        clear_platform_overlay_cutout(sw, sh);
+                    }
+                    let _ = ov.hide();
+                    ov.set_overlay_mode(OverlayMode::Screenshot);
+                    ov.set_rec_is_finalizing(false);
+                    ov.set_rec_is_paused(false);
+                    ov.set_background_image(slint::Image::default());
+                    ov.set_bg_tiles(slint::ModelRc::default());
+                    clear_preview_layer(&ov);
+                    daemon::set_overlay_active(false);
+                }
+            }
+        }
+    };
+
+    let pause_recording = {
+        let recorder_ctrl = recorder_ctrl.clone();
+        let overlay_weak = overlay_weak.clone();
+        move || {
+            if !recorder_ctrl.is_active() {
+                return;
+            }
+            let paused = recorder_ctrl.toggle_pause();
+            if let Some(ov) = overlay_weak.upgrade() {
+                if ov.get_overlay_mode() == OverlayMode::Recording {
+                    ov.set_rec_is_paused(paused);
+                }
+            }
+            ACTIVE_RECORDING_BAR.with(|cell| {
+                if let Some(bar) = cell.borrow().as_ref() {
+                    bar.set_is_paused(paused);
+                }
+            });
+            ACTIVE_RECORDING_BORDER.with(|cell| {
+                if let Some(border) = cell.borrow().as_ref() {
+                    border.set_is_paused(paused);
+                }
+            });
+        }
+    };
+
+    let stop_recording_and_save = {
+        let recorder_ctrl = recorder_ctrl.clone();
+        let overlay_weak = overlay_weak.clone();
+        let destroy_recording_ui = destroy_recording_ui.clone();
+        let last_save_dir = last_save_dir.clone();
+        move || {
+            let Some(handle) = recorder_ctrl.begin_stop() else {
+                return;
+            };
+            // Immediately reflect Finalizing state on UI buttons to prevent double clicks.
+            if let Some(ov) = overlay_weak.upgrade() {
+                if ov.get_overlay_mode() == OverlayMode::Recording {
+                    ov.set_rec_is_finalizing(true);
+                }
+            }
+            ACTIVE_RECORDING_BAR.with(|cell| {
+                if let Some(bar) = cell.borrow().as_ref() {
+                    bar.set_is_finalizing(true);
+                }
+            });
+            ACTIVE_RECORDING_BORDER.with(|cell| {
+                if let Some(border) = cell.borrow().as_ref() {
+                    border.set_is_finalizing(true);
+                }
+            });
+
+            let destroy_ui_ok = destroy_recording_ui.clone();
+            let destroy_ui_err = destroy_recording_ui.clone();
+            let last_save_dir = last_save_dir.clone();
+            let ask_save_dialog = daemon::get_ask_save_video_dialog();
+            std::thread::spawn(move || {
+                run_guarded("stop_recording_and_save", || {
+                    match handle.finalize_for_save() {
+                        Ok((summary, saving_guard)) => {
+                            if ask_save_dialog {
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    let _guard = saving_guard;
+                                    run_guarded("save_recording_dialog", || {
+                                        destroy_ui_ok();
+                                        daemon::set_recording_active(false);
+
+                                        let initial_dir = last_save_dir
+                                            .lock()
+                                            .clone()
+                                            .unwrap_or_else(config::default_video_save_dir);
+                                        let chosen = rfd::FileDialog::new()
+                                            .set_title("Save Recording As")
+                                            .set_directory(initial_dir)
+                                            .set_file_name(config::default_recording_filename())
+                                            .add_filter("MP4 Video (*.mp4)", &["mp4"])
+                                            .save_file();
+
+                                        if let Some(selected) = chosen {
+                                            let target_path =
+                                                config::ensure_mp4_extension(&selected);
+                                            if let Some(parent) = target_path.parent() {
+                                                if !parent.as_os_str().is_empty() {
+                                                    *last_save_dir.lock() =
+                                                        Some(parent.to_path_buf());
+                                                }
+                                            }
+                                            match recorder::move_temp_recording(
+                                                &summary.temp_path,
+                                                &target_path,
+                                            ) {
+                                                Ok(()) => {
+                                                    show_info_notification(
+                                                        "LocalShot — Recording Saved",
+                                                        &format!(
+                                                            "Saved {} ({}, {} frames)",
+                                                            target_path.display(),
+                                                            recorder::format_duration_ms(
+                                                                summary.duration.as_millis() as u64
+                                                            ),
+                                                            summary.frame_count
+                                                        ),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    show_error_dialog(
+                                                    "LocalShot — Save Recording Failed",
+                                                    &format!(
+                                                        "{}\n\nTemporary recording preserved at:\n{}",
+                                                        e,
+                                                        summary.temp_path.display()
+                                                    ),
+                                                );
+                                                }
+                                            }
+                                        } else {
+                                            // User canceled Save As: preserve recording via collision-safe auto-save.
+                                            match recorder::move_temp_recording_unique_in_dir(
+                                                &summary.temp_path,
+                                                &config::default_video_save_dir(),
+                                                &config::default_recording_filename(),
+                                            ) {
+                                                Ok(fallback_path) => {
+                                                    show_info_notification(
+                                                        "LocalShot — Recording Auto-Saved",
+                                                        &format!(
+                                                            "Save dialog canceled; saved to {}",
+                                                            fallback_path.display()
+                                                        ),
+                                                    );
+                                                }
+                                                Err(_) => {
+                                                    let _ =
+                                                        std::fs::remove_file(&summary.temp_path);
+                                                }
+                                            }
+                                        }
+
+                                        if is_oneshot {
+                                            let _ = slint::quit_event_loop();
+                                        }
+                                    });
+                                    drop(_guard);
+                                });
+                            } else {
+                                let move_res = recorder::move_temp_recording_unique_in_dir(
+                                    &summary.temp_path,
+                                    &config::default_video_save_dir(),
+                                    &config::default_recording_filename(),
+                                );
+
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    let _guard = saving_guard;
+                                    run_guarded("save_recording_notify", || {
+                                        destroy_ui_ok();
+                                        daemon::set_recording_active(false);
+
+                                        match move_res {
+                                            Ok(target_path) => {
+                                                show_info_notification(
+                                                    "LocalShot — Recording Saved",
+                                                    &format!(
+                                                        "Saved {} ({}, {} frames)",
+                                                        target_path.display(),
+                                                        recorder::format_duration_ms(
+                                                            summary.duration.as_millis() as u64
+                                                        ),
+                                                        summary.frame_count
+                                                    ),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                // Keep temp_path intact so user never loses their recording.
+                                                show_error_dialog(
+                                                    "LocalShot — Save Recording Failed",
+                                                    &format!(
+                                                    "{}\n\nTemporary recording preserved at:\n{}",
+                                                    e,
+                                                    summary.temp_path.display()
+                                                ),
+                                                );
+                                            }
+                                        }
+
+                                        if is_oneshot {
+                                            let _ = slint::quit_event_loop();
+                                        }
+                                    });
+                                    drop(_guard);
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                destroy_ui_err();
+                                daemon::set_recording_active(false);
+                                show_error_dialog("LocalShot — Recording Failed", &e);
+                                if is_oneshot {
+                                    let _ = slint::quit_event_loop();
+                                }
+                            });
+                        }
+                    }
                 });
             });
         }
+    };
 
-        daemon::set_full_capture_callback(|| {
-            std::thread::spawn(|| {
-                run_guarded("full_capture_callback", perform_full_capture);
-            });
-        });
-
-        daemon::set_quit_callback(|| {
-            let _ = slint::invoke_from_event_loop(|| {
-                let _ = slint::quit_event_loop();
-            });
-        });
-
-        daemon::set_update_callback(|| {
-            std::thread::spawn(|| {
-                run_guarded("update_callback", || {
-                    updater::check_for_updates(true);
+    let cancel_recording = {
+        let recorder_ctrl = recorder_ctrl.clone();
+        let destroy_recording_ui = destroy_recording_ui.clone();
+        move || {
+            let _ = recorder_ctrl.cancel_starting();
+            let handle = recorder_ctrl.begin_stop();
+            destroy_recording_ui();
+            daemon::set_recording_active(false);
+            if let Some(handle) = handle {
+                std::thread::spawn(move || {
+                    run_guarded("cancel_recording", || {
+                        handle.cancel();
+                    });
+                    if is_oneshot {
+                        let _ = slint::invoke_from_event_loop(|| {
+                            let _ = slint::quit_event_loop();
+                        });
+                    }
                 });
+            }
+        }
+    };
+
+    let start_recording_region = {
+        let recorder_ctrl = recorder_ctrl.clone();
+        let overlay_weak = overlay_weak.clone();
+        let active_cutout_screen = active_cutout_screen.clone();
+        let pause_fn_outer = pause_recording.clone();
+        let stop_fn_outer = stop_recording_and_save.clone();
+        let cancel_fn_outer = cancel_recording.clone();
+        let destroy_ui_outer = destroy_recording_ui.clone();
+        move |region: RecordingRegion, screen_bounds: Option<(i32, i32, u32, u32)>| {
+            let Ok(start_guard) = recorder_ctrl.begin_starting() else {
+                return;
+            };
+            daemon::set_recording_active(true);
+
+            let fps = daemon::get_recording_fps();
+            let recorder_ctrl_bg = recorder_ctrl.clone();
+            let overlay_weak_bg = overlay_weak.clone();
+            let active_cutout_bg = active_cutout_screen.clone();
+            let pause_fn_bg = pause_fn_outer.clone();
+            let stop_fn_bg = stop_fn_outer.clone();
+            let cancel_fn_bg = cancel_fn_outer.clone();
+            let destroy_ui_bg = destroy_ui_outer.clone();
+
+            // Run portal handshake + PipeWire/GDI/X11 setup off the Slint UI thread so
+            // windows never freeze or become unresponsive to the desktop compositor.
+            std::thread::spawn(move || {
+                let start_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    recorder_ctrl_bg.start_with_guard(start_guard, region, fps)
+                }))
+                .unwrap_or_else(|_| Err("Recorder startup panicked.".to_string()));
+
+                match start_res {
+                    Ok(()) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            run_guarded("show_recording_ui", || {
+                                if !recorder_ctrl_bg.is_active() {
+                                    daemon::set_recording_active(false);
+                                    return;
+                                }
+
+                                // Recording UI strategy:
+                                // - On Windows: click-through `RecordingBorderWindow` (for area recording)
+                                //   + standalone floating `RecordingBar` (excluded from capture via
+                                //   WDA_EXCLUDEFROMCAPTURE), so other windows stay 100% clickable and
+                                //   Stop/Pause controls can NEVER be clipped by a window cutout hole.
+                                // - On Linux X11: XShape cutout overlay ONLY when the control bar fits
+                                //   strictly outside the hole; otherwise falls back to floating `RecordingBar`.
+                                // - On Wayland / Full Screen: floating `RecordingBar`.
+                                #[cfg(target_os = "linux")]
+                                let use_x11_cutout_candidate = !linux_desktop::is_wayland_session();
+                                #[cfg(not(target_os = "linux"))]
+                                let use_x11_cutout_candidate = false;
+
+                                #[cfg(target_os = "windows")]
+                                if screen_bounds.is_some() {
+                                    if let Ok(border) = RecordingBorderWindow::new() {
+                                        border.set_is_paused(false);
+                                        border.set_is_finalizing(false);
+                                        let bx = region.x.saturating_sub(2);
+                                        let by = region.y.saturating_sub(2);
+                                        let bw = region.width.saturating_add(4);
+                                        let bh = region.height.saturating_add(4);
+                                        border.window().set_position(PhysicalPosition::new(bx, by));
+                                        border.window().set_size(PhysicalSize::new(bw, bh));
+                                        if border.show().is_ok() {
+                                            border
+                                                .window()
+                                                .set_position(PhysicalPosition::new(bx, by));
+                                            border.window().set_size(PhysicalSize::new(bw, bh));
+                                            let excluded =
+                                                windows_platform::setup_recording_border_window(
+                                                    border.window(),
+                                                );
+                                            if excluded {
+                                                ACTIVE_RECORDING_BORDER.with(|cell| {
+                                                    if let Some(old) =
+                                                        cell.borrow_mut().replace(border)
+                                                    {
+                                                        let _ = old.hide();
+                                                        drop(old);
+                                                    }
+                                                });
+                                            } else {
+                                                // Older Win10 < 2004 without WDA_EXCLUDEFROMCAPTURE:
+                                                // hide border so it never leaks into the recorded video.
+                                                let _ = border.hide();
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let mut using_cutout_overlay = false;
+                                if use_x11_cutout_candidate {
+                                    if let (Some((sx, sy, sw, sh)), Some(ov)) =
+                                        (screen_bounds, overlay_weak_bg.upgrade())
+                                    {
+                                        let hole_x = region.x - sx;
+                                        let hole_y = region.y - sy;
+                                        let curtain_rects = geometry::compute_cutout_curtain_rects(
+                                            sw,
+                                            sh,
+                                            hole_x,
+                                            hole_y,
+                                            region.width,
+                                            region.height,
+                                        );
+                                        if !curtain_rects.is_empty() {
+                                            ov.set_background_image(slint::Image::default());
+                                            ov.set_bg_tiles(slint::ModelRc::default());
+                                            clear_preview_layer(&ov);
+                                            ov.set_overlay_mode(OverlayMode::Recording);
+                                            ov.set_rec_elapsed_text("00:00".into());
+                                            ov.set_rec_fps_text(
+                                                format!("{} FPS", fps.as_u32()).into(),
+                                            );
+                                            ov.set_rec_is_paused(false);
+                                            ov.set_rec_is_finalizing(false);
+                                            ov.set_show_toolbars(false);
+
+                                            // Position first so scale_factor() matches the target monitor.
+                                            position_and_show_overlay(&ov, sx, sy, sw, sh);
+
+                                            let scale = ov.window().scale_factor().max(1.0);
+                                            let (lx, ly, lw, lh) = coord::physical_to_logical_rect(
+                                                hole_x,
+                                                hole_y,
+                                                region.width,
+                                                region.height,
+                                                scale,
+                                            );
+                                            let screen_logical = (
+                                                coord::physical_to_logical(sw as f32, scale),
+                                                coord::physical_to_logical(sh as f32, scale),
+                                            );
+                                            let hole_rect = interaction::RectF {
+                                                x: lx,
+                                                y: ly,
+                                                w: lw,
+                                                h: lh,
+                                            };
+                                            let (bx, by) =
+                                                interaction::calculate_single_bar_position(
+                                                    hole_rect,
+                                                    screen_logical,
+                                                    (316.0, 46.0),
+                                                );
+                                            let bar_rect = interaction::RectF {
+                                                x: bx,
+                                                y: by,
+                                                w: 316.0,
+                                                h: 46.0,
+                                            };
+
+                                            // Only use cutout overlay if the control bar fits strictly
+                                            // outside the cutout hole (never clipped!).
+                                            if !bar_rect.overlaps(&hole_rect) {
+                                                ov.set_sel_x(lx);
+                                                ov.set_sel_y(ly);
+                                                ov.set_sel_w(lw);
+                                                ov.set_sel_h(lh);
+                                                ov.set_rec_bar_x(bx);
+                                                ov.set_rec_bar_y(by);
+
+                                                #[cfg(target_os = "linux")]
+                                                let cutout_ok =
+                                                    linux_desktop::set_x11_overlay_cutout(
+                                                        sw,
+                                                        sh,
+                                                        hole_x,
+                                                        hole_y,
+                                                        region.width,
+                                                        region.height,
+                                                    );
+                                                #[cfg(not(target_os = "linux"))]
+                                                let cutout_ok = false;
+
+                                                if cutout_ok {
+                                                    *active_cutout_bg.lock() = Some((sw, sh));
+                                                    daemon::set_overlay_active(true);
+                                                    using_cutout_overlay = true;
+                                                }
+                                            }
+
+                                            if !using_cutout_overlay {
+                                                let _ = ov.hide();
+                                                ov.set_overlay_mode(OverlayMode::Screenshot);
+                                                daemon::set_overlay_active(false);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                let mut bar_weak_opt: Option<slint::Weak<RecordingBar>> = None;
+                                if !using_cutout_overlay {
+                                    let bar = match RecordingBar::new() {
+                                        Ok(b) => b,
+                                        Err(e) => {
+                                            eprintln!(
+                                                "LocalShot: RecordingBar creation failed: {}",
+                                                e
+                                            );
+                                            return;
+                                        }
+                                    };
+                                    let bar_weak = bar.as_weak();
+
+                                    {
+                                        let pause_fn = pause_fn_bg.clone();
+                                        bar.on_pause_toggled(move || {
+                                            run_guarded("recording_bar_pause", &pause_fn);
+                                        });
+                                    }
+                                    {
+                                        let stop_fn = stop_fn_bg.clone();
+                                        bar.on_stop_requested(move || {
+                                            run_guarded("recording_bar_stop", &stop_fn);
+                                        });
+                                    }
+                                    {
+                                        let cancel_fn = cancel_fn_bg.clone();
+                                        bar.on_cancel_requested(move || {
+                                            run_guarded("recording_bar_cancel", &cancel_fn);
+                                        });
+                                    }
+                                    {
+                                        let bw = bar_weak.clone();
+                                        bar.on_drag_started(move || {
+                                            run_guarded("recording_bar_drag", || {
+                                                if let Some(b) = bw.upgrade() {
+                                                    let _ = b.window().with_winit_window(|w| {
+                                                        let _ = w.drag_window();
+                                                    });
+                                                }
+                                            });
+                                        });
+                                    }
+                                    {
+                                        let stop_fn = stop_fn_bg.clone();
+                                        bar.window().on_close_requested(move || {
+                                            run_guarded("recording_bar_wm_close", &stop_fn);
+                                            slint::CloseRequestResponse::HideWindow
+                                        });
+                                    }
+
+                                    bar.set_elapsed_text("00:00".into());
+                                    bar.set_fps_text(format!("{} FPS", fps.as_u32()).into());
+                                    bar.set_is_paused(false);
+                                    bar.set_is_finalizing(false);
+
+                                    let scale = bar.window().scale_factor().max(1.0);
+                                    let bar_w_phys = (316.0 * scale).round() as i32;
+                                    let bar_h_phys = (46.0 * scale).round() as i32;
+                                    let bar_x = region.x + ((region.width as i32) - bar_w_phys) / 2;
+                                    let bar_y = if region.y >= bar_h_phys + 16 {
+                                        region.y - bar_h_phys - 12
+                                    } else {
+                                        region.y + 12
+                                    };
+                                    bar.window()
+                                        .set_position(PhysicalPosition::new(bar_x, bar_y));
+                                    if let Err(e) = bar.show() {
+                                        eprintln!("LocalShot: recording bar show error: {}", e);
+                                    }
+                                    // Re-read scale_factor after moving to target monitor for mixed-DPI accuracy.
+                                    let real_scale = bar.window().scale_factor().max(1.0);
+                                    if (real_scale - scale).abs() > 0.01 {
+                                        let bw_p = (320.0 * real_scale).round() as i32;
+                                        let bh_p = (48.0 * real_scale).round() as i32;
+                                        let rx = region.x + ((region.width as i32) - bw_p) / 2;
+                                        let ry = if region.y >= bh_p + 16 {
+                                            region.y - bh_p - 12
+                                        } else {
+                                            region.y + 12
+                                        };
+                                        bar.window().set_position(PhysicalPosition::new(rx, ry));
+                                    }
+                                    let _ = bar.window().with_winit_window(|w| {
+                                        w.set_window_level(
+                                            slint::winit_030::winit::window::WindowLevel::AlwaysOnTop,
+                                        );
+                                        w.focus_window();
+                                    });
+                                    #[cfg(target_os = "windows")]
+                                    let _ =
+                                        windows_platform::setup_recording_bar_window(bar.window());
+
+                                    ACTIVE_RECORDING_BAR.with(|cell| {
+                                        if let Some(old) = cell.borrow_mut().replace(bar) {
+                                            let _ = old.hide();
+                                            drop(old);
+                                        }
+                                    });
+                                    bar_weak_opt = Some(bar_weak);
+                                }
+
+                                let timer = slint::Timer::default();
+                                let ctrl_t = recorder_ctrl_bg.clone();
+                                let stop_fn_t = stop_fn_bg.clone();
+                                let destroy_ui_t = destroy_ui_bg.clone();
+                                let ov_weak_t = overlay_weak_bg.clone();
+                                timer.start(
+                                    slint::TimerMode::Repeated,
+                                    std::time::Duration::from_millis(200),
+                                    move || {
+                                        if let Some(err) = ctrl_t.take_background_error() {
+                                            if ctrl_t.frame_count() > 0 {
+                                                // Salvage all frames recorded before the interruption.
+                                                show_info_notification(
+                                                    "LocalShot — Recording Interrupted",
+                                                    &format!(
+                                                        "Capture interrupted ({}); saving recorded video...",
+                                                        err
+                                                    ),
+                                                );
+                                                stop_fn_t();
+                                            } else {
+                                                destroy_ui_t();
+                                                daemon::set_recording_active(false);
+                                                if let Some(handle) = ctrl_t.begin_stop() {
+                                                    std::thread::spawn(move || {
+                                                        handle.cancel();
+                                                    });
+                                                }
+                                                show_error_dialog(
+                                                    "LocalShot — Recording Interrupted",
+                                                    &err,
+                                                );
+                                                if is_oneshot {
+                                                    let _ = slint::quit_event_loop();
+                                                }
+                                            }
+                                            return;
+                                        }
+                                        let ms = ctrl_t.elapsed_ms();
+                                        let elapsed_str: slint::SharedString =
+                                            recorder::format_duration_ms(ms).into();
+                                        let paused = ctrl_t.is_paused();
+                                        if let Some(ov) = ov_weak_t.upgrade() {
+                                            if ov.get_overlay_mode() == OverlayMode::Recording {
+                                                ov.set_rec_elapsed_text(elapsed_str.clone());
+                                                ov.set_rec_is_paused(paused);
+                                            }
+                                        }
+                                        if let Some(bw) = &bar_weak_opt {
+                                            if let Some(b) = bw.upgrade() {
+                                                b.set_elapsed_text(elapsed_str);
+                                                b.set_is_paused(paused);
+                                            }
+                                        }
+                                        ACTIVE_RECORDING_BORDER.with(|cell| {
+                                            if let Some(border) = cell.borrow().as_ref() {
+                                                border.set_is_paused(paused);
+                                            }
+                                        });
+                                    },
+                                );
+                                RECORDING_UI_TIMER.with(|cell| {
+                                    if let Some(old) = cell.borrow_mut().replace(timer) {
+                                        old.stop();
+                                    }
+                                });
+                            });
+                        });
+                    }
+                    Err(e) => {
+                        daemon::set_recording_active(false);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            show_error_dialog("LocalShot — Recording Failed", &e);
+                            if is_oneshot {
+                                let _ = slint::quit_event_loop();
+                            }
+                        });
+                    }
+                }
             });
-        });
-    }
+        }
+    };
 
     // Helper closure to dismiss overlay, release image buffers, and sanitize state.
     // The daemon process stays alive on BOTH Windows and Linux until Quit.
@@ -807,8 +1488,190 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             report_memory_after_dismiss();
             daemon::set_overlay_active(false);
-            if is_oneshot {
+            if is_oneshot && !daemon::is_recording_active() {
                 let _ = slint::quit_event_loop();
+            }
+        }
+    };
+
+    {
+        let dismiss = dismiss.clone();
+        let stop_rec = stop_recording_and_save.clone();
+        let overlay_weak = overlay_weak.clone();
+        overlay.window().on_close_requested(move || {
+            let in_recording = overlay_weak
+                .upgrade()
+                .is_some_and(|ov| ov.get_overlay_mode() == OverlayMode::Recording);
+            if in_recording {
+                run_guarded("overlay_recording_wm_close", &stop_rec);
+            } else {
+                run_guarded("overlay_wm_close", &dismiss);
+            }
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
+
+    // Setup global background daemon callbacks
+    if !is_oneshot {
+        {
+            let overlay_weak = overlay_weak.clone();
+            let state_lock = state_lock.clone();
+            let recorder_ctrl = recorder_ctrl.clone();
+            daemon::set_capture_callback(move || {
+                if recorder_ctrl.is_busy() {
+                    return;
+                }
+                trigger_capture_async(overlay_weak.clone(), state_lock.clone(), false);
+            });
+        }
+
+        daemon::set_full_capture_callback(|| {
+            std::thread::spawn(|| {
+                run_guarded("full_capture_callback", perform_full_capture);
+            });
+        });
+
+        {
+            let overlay_weak = overlay_weak.clone();
+            let state_lock = state_lock.clone();
+            let recorder_ctrl = recorder_ctrl.clone();
+            daemon::set_record_area_callback(move || {
+                if recorder_ctrl.is_busy() {
+                    return;
+                }
+                trigger_capture_async(overlay_weak.clone(), state_lock.clone(), true);
+            });
+        }
+
+        {
+            let overlay_weak = overlay_weak.clone();
+            let state_lock = state_lock.clone();
+            let pending_text_pos = pending_text_pos.clone();
+            let start_rec = start_recording_region.clone();
+            let stop_rec = stop_recording_and_save.clone();
+            let recorder_ctrl = recorder_ctrl.clone();
+            daemon::set_record_full_callback(move || {
+                let state_lock = state_lock.clone();
+                let pending_text_pos = pending_text_pos.clone();
+                let start_rec = start_rec.clone();
+                let stop_rec = stop_rec.clone();
+                let recorder_ctrl = recorder_ctrl.clone();
+                let _ = overlay_weak.upgrade_in_event_loop(move |overlay| {
+                    run_guarded("record_full_callback", || {
+                        if recorder_ctrl.is_active() {
+                            stop_rec();
+                            return;
+                        }
+                        if recorder_ctrl.is_busy() {
+                            return;
+                        }
+                        if daemon::is_overlay_active() {
+                            let _ = overlay.hide();
+                            overlay.set_background_image(slint::Image::default());
+                            overlay.set_bg_tiles(slint::ModelRc::default());
+                            clear_preview_layer(&overlay);
+                            *pending_text_pos.lock() = None;
+                            {
+                                let mut guard = state_lock.lock();
+                                if let Some(state) = guard.as_mut() {
+                                    state.sanitize();
+                                }
+                                *guard = None;
+                            }
+                            daemon::set_overlay_active(false);
+                        }
+                        match recorder::active_monitor_region() {
+                            Ok(region) => start_rec(region, None),
+                            Err(e) => show_error_dialog("LocalShot — Recording Failed", &e),
+                        }
+                    });
+                });
+            });
+        }
+
+        {
+            let pause_rec = pause_recording.clone();
+            daemon::set_record_pause_callback(move || {
+                let pause_rec = pause_rec.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    run_guarded("daemon_record_pause", &pause_rec);
+                });
+            });
+        }
+
+        {
+            let stop_rec = stop_recording_and_save.clone();
+            daemon::set_record_stop_callback(move || {
+                let stop_rec = stop_rec.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    run_guarded("daemon_record_stop", &stop_rec);
+                });
+            });
+        }
+
+        {
+            let cancel_rec = cancel_recording.clone();
+            daemon::set_record_cancel_callback(move || {
+                let cancel_rec = cancel_rec.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    run_guarded("daemon_record_cancel", &cancel_rec);
+                });
+            });
+        }
+
+        {
+            let recorder_ctrl = recorder_ctrl.clone();
+            daemon::set_quit_callback(move || {
+                recorder_ctrl.cancel();
+                let _ = slint::invoke_from_event_loop(|| {
+                    let _ = slint::quit_event_loop();
+                });
+            });
+        }
+
+        daemon::set_update_callback(|| {
+            std::thread::spawn(|| {
+                run_guarded("update_callback", || {
+                    updater::check_for_updates(true);
+                });
+            });
+        });
+    }
+
+    // Helper to commit active inline text annotation if one is open
+    let commit_pending_text = {
+        let state_lock = state_lock.clone();
+        let overlay_weak = overlay_weak.clone();
+        let pending_text_pos = pending_text_pos.clone();
+        move || {
+            let Some(overlay) = overlay_weak.upgrade() else {
+                return;
+            };
+            if !overlay.get_text_editing() {
+                return;
+            }
+            let text = overlay.get_text_edit_value().to_string();
+            overlay.set_text_editing(false);
+            overlay.set_text_edit_value("".into());
+            overlay.invoke_focus_key_handler();
+            let pos = pending_text_pos.lock().take();
+
+            if !text.trim().is_empty() {
+                if let Some((px, py)) = pos {
+                    let mut guard = state_lock.lock();
+                    if let Some(state) = guard.as_mut() {
+                        let ann = draw::Annotation::Text {
+                            x: px,
+                            y: py,
+                            text,
+                            color: state.active_color(),
+                            font_size: state.thickness_for(Tool::Text) as f32,
+                        };
+                        state.commit_annotation(ann);
+                        sync_overlay(&overlay_weak, state.composited_image());
+                        sync_tool_and_history_ui(&overlay, state);
+                    }
+                }
             }
         }
     };
@@ -818,7 +1681,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let state_lock = state_lock.clone();
         let overlay_weak = overlay_weak.clone();
         let dismiss = dismiss.clone();
+        let commit_pending_text = commit_pending_text.clone();
         move || {
+            commit_pending_text();
             let crop = {
                 let guard = state_lock.lock();
                 guard.as_ref().and_then(|s| s.get_final_crop())
@@ -858,7 +1723,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let overlay_weak = overlay_weak.clone();
         let last_save_dir = last_save_dir.clone();
         let dismiss = dismiss.clone();
+        let commit_pending_text = commit_pending_text.clone();
         move || {
+            commit_pending_text();
             let crop = {
                 let guard = state_lock.lock();
                 guard.as_ref().and_then(|s| s.get_final_crop())
@@ -912,18 +1779,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(overlay) = overlay_weak.upgrade() {
                         let _ = overlay.show();
                         #[cfg(target_os = "windows")]
-                        setup_windows_overlay();
+                        windows_platform::setup_overlay_window(overlay.window());
                     }
                 }
             }
         }
     };
 
-    // Copy / Save / Close / Undo / Redo button bindings
+    // Record selected region action (Record button, Enter in record-select, or Ctrl+R in overlay)
+    let record_action = {
+        let state_lock = state_lock.clone();
+        let dismiss = dismiss.clone();
+        let start_recording_region = start_recording_region.clone();
+        let commit_pending_text = commit_pending_text.clone();
+        move || {
+            commit_pending_text();
+            let captured = {
+                let guard = state_lock.lock();
+                guard.as_ref().and_then(|s| {
+                    let (w, h) = s.raw_base.dimensions();
+                    s.selection.crop_bounds(w, h).map(|(cx, cy, cw, ch)| {
+                        (
+                            RecordingRegion {
+                                x: s.monitor_x + cx as i32,
+                                y: s.monitor_y + cy as i32,
+                                width: cw,
+                                height: ch,
+                            },
+                            (s.monitor_x, s.monitor_y, w, h),
+                        )
+                    })
+                })
+            };
+            if let Some((region, screen_bounds)) = captured {
+                // Mark recording active before dismiss() so --oneshot mode does not quit early.
+                daemon::set_recording_active(true);
+                dismiss();
+                start_recording_region(region, Some(screen_bounds));
+            }
+        }
+    };
+
+    // Copy / Save / Record / Close / Recording Cutout Bar / FPS bindings
     {
         let copy_action = copy_action.clone();
+        let record_action = record_action.clone();
+        let overlay_weak = overlay_weak.clone();
         overlay.on_copy_requested(move || {
-            run_guarded("on_copy_requested", &copy_action);
+            let mode = overlay_weak
+                .upgrade()
+                .map(|ov| ov.get_overlay_mode())
+                .unwrap_or(OverlayMode::Screenshot);
+            if mode == OverlayMode::RecordSelect {
+                run_guarded("on_enter_record_select", &record_action);
+            } else if mode == OverlayMode::Screenshot {
+                run_guarded("on_copy_requested", &copy_action);
+            }
         });
     }
 
@@ -935,49 +1846,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     {
+        let record_action = record_action.clone();
+        overlay.on_record_requested(move || {
+            run_guarded("on_record_requested", &record_action);
+        });
+    }
+
+    {
+        let overlay_weak = overlay_weak.clone();
+        overlay.on_fps_selected(move |fps_val| {
+            run_guarded("on_fps_selected", || {
+                let fps = recorder::RecordingFps::from_u32(fps_val.max(15) as u32);
+                daemon::set_recording_fps(fps);
+                let mut cfg = config::load_user_config();
+                cfg.recording_fps = fps.as_u32();
+                let _ = config::save_user_config(&cfg);
+                if let Some(ov) = overlay_weak.upgrade() {
+                    ov.set_recording_fps(fps.as_u32() as i32);
+                }
+            });
+        });
+    }
+
+    {
+        let pause_recording = pause_recording.clone();
+        overlay.on_rec_pause_toggled(move || {
+            run_guarded("overlay_rec_pause", &pause_recording);
+        });
+    }
+
+    {
+        let stop_recording_and_save = stop_recording_and_save.clone();
+        overlay.on_rec_stop_requested(move || {
+            run_guarded("overlay_rec_stop", &stop_recording_and_save);
+        });
+    }
+
+    {
+        let cancel_recording = cancel_recording.clone();
+        overlay.on_rec_cancel_requested(move || {
+            run_guarded("overlay_rec_cancel", &cancel_recording);
+        });
+    }
+
+    {
         let dismiss = dismiss.clone();
         overlay.on_close_requested(move || {
             run_guarded("on_close_requested", &dismiss);
         });
     }
-
-    // Helper to commit active inline text annotation if one is open
-    let commit_pending_text = {
-        let state_lock = state_lock.clone();
-        let overlay_weak = overlay_weak.clone();
-        let pending_text_pos = pending_text_pos.clone();
-        move || {
-            let Some(overlay) = overlay_weak.upgrade() else {
-                return;
-            };
-            if !overlay.get_text_editing() {
-                return;
-            }
-            let text = overlay.get_text_edit_value().to_string();
-            overlay.set_text_editing(false);
-            overlay.set_text_edit_value("".into());
-            overlay.invoke_focus_key_handler();
-            let pos = pending_text_pos.lock().take();
-
-            if !text.trim().is_empty() {
-                if let Some((px, py)) = pos {
-                    let mut guard = state_lock.lock();
-                    if let Some(state) = guard.as_mut() {
-                        let ann = draw::Annotation::Text {
-                            x: px,
-                            y: py,
-                            text,
-                            color: state.active_color(),
-                            font_size: state.thickness_for(Tool::Text) as f32,
-                        };
-                        state.commit_annotation(ann);
-                        sync_overlay(&overlay_weak, state.composited_image());
-                        sync_tool_and_history_ui(&overlay, state);
-                    }
-                }
-            }
-        }
-    };
 
     // Undo requested
     {
@@ -1220,10 +2137,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                         }
                         SelectionMachine::Selected => {
-                            // Test resize handles first with physical pixel tolerance
-                            if let Some(handle) =
-                                interaction::hit_test_handle(&state.selection, (phys_x, phys_y), 8)
-                            {
+                            // Test resize handles first with DPI-scaled physical pixel tolerance
+                            let handle_tol = geometry::dpi_scaled_tolerance(8.0, scale);
+                            if let Some(handle) = interaction::hit_test_handle(
+                                &state.selection,
+                                (phys_x, phys_y),
+                                handle_tol,
+                            ) {
                                 state.machine = SelectionMachine::Resizing(handle);
                                 state.drag_start = (phys_x, phys_y);
                                 state.initial_rect = state.selection;
@@ -1293,9 +2213,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "move" => {
                     // Update hover cursor when not actively dragging
                     if !pressed && state.machine == SelectionMachine::Selected {
-                        let cursor = if let Some(h) =
-                            interaction::hit_test_handle(&state.selection, (phys_x, phys_y), 8)
-                        {
+                        let handle_tol = geometry::dpi_scaled_tolerance(8.0, scale);
+                        let cursor = if let Some(h) = interaction::hit_test_handle(
+                            &state.selection,
+                            (phys_x, phys_y),
+                            handle_tol,
+                        ) {
                             cursor_for_handle(h)
                         } else if interaction::hit_test_selection(
                             &state.selection,
@@ -1445,9 +2368,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "up" => {
                     match state.machine {
                         SelectionMachine::Selecting => {
-                            if state.selection.w >= interaction::MIN_SELECTION_SIZE
-                                && state.selection.h >= interaction::MIN_SELECTION_SIZE
+                            let min_dim = if overlay.get_overlay_mode() == OverlayMode::RecordSelect
                             {
+                                recorder::MIN_RECORDING_DIM
+                            } else {
+                                interaction::MIN_SELECTION_SIZE
+                            };
+                            if state.selection.w >= min_dim && state.selection.h >= min_dim {
                                 state.machine = SelectionMachine::Selected;
                             } else {
                                 state.machine = SelectionMachine::Idle;
@@ -1499,6 +2426,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(overlay) = overlay_weak.upgrade() else {
                 return;
             };
+            if overlay.get_overlay_mode() == OverlayMode::Recording {
+                return;
+            }
             if overlay.get_text_editing() {
                 *pending_text_pos.lock() = None;
                 overlay.set_text_editing(false);
@@ -1558,6 +2488,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let overlay_weak = overlay_weak.clone();
         let copy_action = copy_action.clone();
         let save_action = save_action.clone();
+        let record_action = record_action.clone();
         overlay.on_key_event(move |text, ctrl, shift, alt| {
             let Some(key) = keyboard::normalize_key_text(&text) else {
                 return;
@@ -1565,6 +2496,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let Some(overlay) = overlay_weak.upgrade() else {
                 return;
             };
+            let mode = overlay.get_overlay_mode();
+            if mode == OverlayMode::Recording {
+                return;
+            }
 
             if ctrl {
                 match key {
@@ -1578,13 +2513,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             sync_selection_to_overlay(&overlay, state);
                         }
                     }
-                    'c' => {
+                    'c' if mode == OverlayMode::Screenshot => {
                         copy_action();
                     }
-                    's' => {
+                    's' if mode == OverlayMode::Screenshot => {
                         save_action();
                     }
-                    'z' if !shift => {
+                    'r' => {
+                        record_action();
+                    }
+                    'z' if !shift && mode == OverlayMode::Screenshot => {
                         let mut guard = state_lock.lock();
                         if let Some(state) = guard.as_mut() {
                             if state.undo() {
@@ -1593,7 +2531,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             sync_tool_and_history_ui(&overlay, state);
                         }
                     }
-                    'y' | 'z' => {
+                    'y' | 'z' if mode == OverlayMode::Screenshot => {
                         let mut guard = state_lock.lock();
                         if let Some(state) = guard.as_mut() {
                             if state.redo() {
@@ -1604,7 +2542,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     _ => {}
                 }
-            } else if !alt {
+            } else if !alt && mode == OverlayMode::Screenshot {
                 let tool = match key {
                     'p' => Some(Tool::Pen),
                     'l' => Some(Tool::Line),
@@ -1629,7 +2567,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if is_oneshot {
-        if !perform_capture(&overlay, &state_lock) {
+        if !perform_capture(&overlay, &state_lock, false) {
             eprintln!(
                 "LocalShot: Could not capture screen, aborting without opening blank window."
             );
@@ -1641,6 +2579,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Keep daemon alive on both Windows and Linux until explicit Quit.
     slint::run_event_loop_until_quit()?;
+
+    destroy_recording_ui();
+    recorder_ctrl.cancel();
+    daemon::set_recording_active(false);
 
     {
         let mut guard = state_lock.lock();
@@ -1658,18 +2600,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_cli_args() {
-        assert_eq!(parse_cli_args(std::iter::empty::<&str>()), CliAction::Area);
-        assert_eq!(parse_cli_args(["--area"]), CliAction::Area);
-        assert_eq!(parse_cli_args(["--full"]), CliAction::Full);
-        assert_eq!(parse_cli_args(["--daemon"]), CliAction::Daemon);
-        assert_eq!(parse_cli_args(["--background"]), CliAction::Daemon);
-        assert_eq!(parse_cli_args(["--quit"]), CliAction::Quit);
-        assert_eq!(parse_cli_args(["--check-updates"]), CliAction::CheckUpdates);
-        assert_eq!(parse_cli_args(["--update"]), CliAction::CheckUpdates);
-        assert_eq!(parse_cli_args(["--wayland-help"]), CliAction::WaylandHelp);
-        assert_eq!(parse_cli_args(["--shortcuts-help"]), CliAction::WaylandHelp);
-        assert_eq!(parse_cli_args(["--oneshot"]), CliAction::Oneshot);
+    fn test_should_retry_capture() {
         assert!(should_retry_capture(false));
         assert!(!should_retry_capture(true));
     }

@@ -7,7 +7,7 @@ description = "100% offline, privacy-first, 1:1 Lightshot clone"
 license = "MIT"
 
 [dependencies]
-slint = { version = "1.8", default-features = true }
+slint = { version = "1.8", default-features = true, features = ["unstable-winit-030"] }
 xcap = { version = "0.0.14", features = ["vendored"] }
 arboard = "3.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
@@ -23,11 +23,12 @@ tiny-skia = "0.12"
 ab_glyph = "0.2.32"
 fontdb = "0.24.0"
 minisign-verify = "0.3.0"
+openh264 = "0.9.10"
 
 [features]
 default = []
 loupe = []
-portal-shortcuts = ["dep:ashpd"]
+portal-shortcuts = []
 layer-shell = []
 
 [profile.release]
@@ -45,7 +46,9 @@ muda = "0.20.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 xcb = "1.4"
 gtk = "0.18"
-ashpd = { version = "0.11.1", default-features = false, optional = true }
+ashpd = { version = "0.11.1", default-features = false }
+futures-executor = "0.3"
+pipewire = "0.10.1"
 
 [build-dependencies]
 slint-build = "1.8"
@@ -55,3 +58,26 @@ winres = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56.0"
+raw-window-handle = "0.6"
+widestring = "1.2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+] }

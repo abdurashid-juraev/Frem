@@ -5,7 +5,7 @@ use interprocess::local_socket::{
 use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,11 @@ pub enum DaemonInitResult {
 pub enum IpcCommand {
     CaptureArea,
     CaptureFull,
+    RecordArea,
+    RecordFull,
+    RecordPause,
+    RecordStop,
+    RecordCancel,
     Quit,
     Ping,
 }
@@ -30,6 +35,9 @@ const TRIGGER_DEBOUNCE: Duration = Duration::from_millis(300);
 const TRAY_HIDE_DELAY: Duration = Duration::from_millis(140);
 
 static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RECORDING_FPS: AtomicU32 = AtomicU32::new(30);
+static ASK_SAVE_VIDEO_DIALOG: AtomicBool = AtomicBool::new(false);
 static LAST_TRIGGER: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub fn is_overlay_active() -> bool {
@@ -38,6 +46,30 @@ pub fn is_overlay_active() -> bool {
 
 pub fn set_overlay_active(active: bool) {
     OVERLAY_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+pub fn is_recording_active() -> bool {
+    RECORDING_ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn set_recording_active(active: bool) {
+    RECORDING_ACTIVE.store(active, Ordering::SeqCst);
+}
+
+pub fn get_recording_fps() -> crate::recorder::RecordingFps {
+    crate::recorder::RecordingFps::from_u32(RECORDING_FPS.load(Ordering::SeqCst))
+}
+
+pub fn set_recording_fps(fps: crate::recorder::RecordingFps) {
+    RECORDING_FPS.store(fps.as_u32(), Ordering::SeqCst);
+}
+
+pub fn get_ask_save_video_dialog() -> bool {
+    ASK_SAVE_VIDEO_DIALOG.load(Ordering::SeqCst)
+}
+
+pub fn set_ask_save_video_dialog(ask: bool) {
+    ASK_SAVE_VIDEO_DIALOG.store(ask, Ordering::SeqCst);
 }
 
 fn should_accept_trigger_at(last: &mut Option<Instant>, now: Instant, window: Duration) -> bool {
@@ -60,6 +92,11 @@ fn should_accept_trigger() -> bool {
 type DaemonCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 static CAPTURE_AREA_CALLBACK: Mutex<Option<DaemonCallback>> = Mutex::new(None);
 static CAPTURE_FULL_CALLBACK: Mutex<Option<DaemonCallback>> = Mutex::new(None);
+static RECORD_AREA_CALLBACK: Mutex<Option<DaemonCallback>> = Mutex::new(None);
+static RECORD_FULL_CALLBACK: Mutex<Option<DaemonCallback>> = Mutex::new(None);
+static RECORD_PAUSE_CALLBACK: Mutex<Option<DaemonCallback>> = Mutex::new(None);
+static RECORD_STOP_CALLBACK: Mutex<Option<DaemonCallback>> = Mutex::new(None);
+static RECORD_CANCEL_CALLBACK: Mutex<Option<DaemonCallback>> = Mutex::new(None);
 static QUIT_CALLBACK: Mutex<Option<DaemonCallback>> = Mutex::new(None);
 static UPDATE_CALLBACK: Mutex<Option<DaemonCallback>> = Mutex::new(None);
 
@@ -69,6 +106,26 @@ pub fn set_capture_callback<F: Fn() + Send + Sync + 'static>(cb: F) {
 
 pub fn set_full_capture_callback<F: Fn() + Send + Sync + 'static>(cb: F) {
     *CAPTURE_FULL_CALLBACK.lock() = Some(Arc::new(cb));
+}
+
+pub fn set_record_area_callback<F: Fn() + Send + Sync + 'static>(cb: F) {
+    *RECORD_AREA_CALLBACK.lock() = Some(Arc::new(cb));
+}
+
+pub fn set_record_full_callback<F: Fn() + Send + Sync + 'static>(cb: F) {
+    *RECORD_FULL_CALLBACK.lock() = Some(Arc::new(cb));
+}
+
+pub fn set_record_pause_callback<F: Fn() + Send + Sync + 'static>(cb: F) {
+    *RECORD_PAUSE_CALLBACK.lock() = Some(Arc::new(cb));
+}
+
+pub fn set_record_stop_callback<F: Fn() + Send + Sync + 'static>(cb: F) {
+    *RECORD_STOP_CALLBACK.lock() = Some(Arc::new(cb));
+}
+
+pub fn set_record_cancel_callback<F: Fn() + Send + Sync + 'static>(cb: F) {
+    *RECORD_CANCEL_CALLBACK.lock() = Some(Arc::new(cb));
 }
 
 pub fn set_quit_callback<F: Fn() + Send + Sync + 'static>(cb: F) {
@@ -113,6 +170,45 @@ pub fn trigger_full_capture() {
     invoke_guarded(cb);
 }
 
+pub fn trigger_record_area() {
+    if !should_accept_trigger() {
+        return;
+    }
+    let cb = RECORD_AREA_CALLBACK.lock().clone();
+    invoke_guarded(cb);
+}
+
+pub fn trigger_record_full() {
+    if !should_accept_trigger() {
+        return;
+    }
+    let cb = RECORD_FULL_CALLBACK.lock().clone();
+    invoke_guarded(cb);
+}
+
+pub fn trigger_record_pause() {
+    let cb = RECORD_PAUSE_CALLBACK.lock().clone();
+    invoke_guarded(cb);
+}
+
+pub fn trigger_record_stop() {
+    let cb = RECORD_STOP_CALLBACK.lock().clone();
+    invoke_guarded(cb);
+}
+
+pub fn trigger_record_cancel() {
+    let cb = RECORD_CANCEL_CALLBACK.lock().clone();
+    invoke_guarded(cb);
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn persist_recording_fps(fps: crate::recorder::RecordingFps) {
+    set_recording_fps(fps);
+    let mut cfg = crate::config::load_user_config();
+    cfg.recording_fps = fps.as_u32();
+    let _ = crate::config::save_user_config(&cfg);
+}
+
 pub fn trigger_quit() {
     let cb = QUIT_CALLBACK.lock().clone();
     invoke_guarded(cb);
@@ -140,6 +236,11 @@ pub fn parse_ipc_command(raw: &str) -> Result<IpcCommand, &'static str> {
     match trimmed {
         "CAPTURE_AREA" => Ok(IpcCommand::CaptureArea),
         "CAPTURE_FULL" => Ok(IpcCommand::CaptureFull),
+        "RECORD_AREA" => Ok(IpcCommand::RecordArea),
+        "RECORD_FULL" => Ok(IpcCommand::RecordFull),
+        "RECORD_PAUSE" => Ok(IpcCommand::RecordPause),
+        "RECORD_STOP" => Ok(IpcCommand::RecordStop),
+        "RECORD_CANCEL" => Ok(IpcCommand::RecordCancel),
         "QUIT" => Ok(IpcCommand::Quit),
         "PING" => Ok(IpcCommand::Ping),
         _ => Err("unknown command"),
@@ -151,6 +252,11 @@ impl IpcCommand {
         match self {
             Self::CaptureArea => "CAPTURE_AREA",
             Self::CaptureFull => "CAPTURE_FULL",
+            Self::RecordArea => "RECORD_AREA",
+            Self::RecordFull => "RECORD_FULL",
+            Self::RecordPause => "RECORD_PAUSE",
+            Self::RecordStop => "RECORD_STOP",
+            Self::RecordCancel => "RECORD_CANCEL",
             Self::Quit => "QUIT",
             Self::Ping => "PING",
         }
@@ -179,7 +285,21 @@ impl IpcEndpoint {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_username_and_session() -> (String, u32) {
+fn windows_user_identity_and_session() -> (String, Option<String>, u32) {
+    if let Some((sid, session_id)) = crate::windows_platform::current_user_sid_and_session() {
+        let sanitized_sid: String = sid
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        return (sanitized_sid, Some(sid), session_id);
+    }
+
     let raw_user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
     let sanitized: String = raw_user
         .chars()
@@ -196,25 +316,15 @@ fn windows_username_and_session() -> (String, u32) {
     } else {
         sanitized
     };
-
-    extern "system" {
-        fn GetCurrentProcessId() -> u32;
-        fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
-    }
-    let mut session_id: u32 = 0;
-    unsafe {
-        let pid = GetCurrentProcessId();
-        let _ = ProcessIdToSessionId(pid, &mut session_id);
-    }
-    (user, session_id)
+    (user, None, 0)
 }
 
 pub fn default_ipc_endpoint() -> IpcEndpoint {
     #[cfg(target_os = "windows")]
     {
-        let (user, session_id) = windows_username_and_session();
+        let (identity, _sid, session_id) = windows_user_identity_and_session();
         IpcEndpoint {
-            raw: format!(r"\\.\pipe\localshot-{}-{}", user, session_id),
+            raw: format!(r"\\.\pipe\localshot-{}-{}", identity, session_id),
             unix_path: None,
             verify_tmp_owner: false,
         }
@@ -365,7 +475,24 @@ where
     }
 
     let name = endpoint.to_socket_name()?;
-    let listener = ListenerOptions::new().name(name).create_sync()?;
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut opts = ListenerOptions::new().name(name);
+
+    #[cfg(target_os = "windows")]
+    {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt as _;
+        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+        if let Some((sid, _session)) = crate::windows_platform::current_user_sid_and_session() {
+            let sddl = crate::windows_platform::build_current_user_pipe_sddl(&sid);
+            if let Ok(wide_sddl) = widestring::U16CString::from_str(&sddl) {
+                if let Ok(sd) = SecurityDescriptor::deserialize(&wide_sddl) {
+                    opts = opts.security_descriptor(sd);
+                }
+            }
+        }
+    }
+
+    let listener = opts.create_sync()?;
 
     if let Some(path) = &endpoint.unix_path {
         apply_unix_socket_permissions(path);
@@ -398,6 +525,11 @@ pub fn check_or_signal_existing_instance(cmd: IpcCommand) -> DaemonInitResult {
     let bind_res = bind_ipc_listener_at(&endpoint, |ipc_cmd| match ipc_cmd {
         IpcCommand::CaptureArea => trigger_capture(),
         IpcCommand::CaptureFull => trigger_full_capture(),
+        IpcCommand::RecordArea => trigger_record_area(),
+        IpcCommand::RecordFull => trigger_record_full(),
+        IpcCommand::RecordPause => trigger_record_pause(),
+        IpcCommand::RecordStop => trigger_record_stop(),
+        IpcCommand::RecordCancel => trigger_record_cancel(),
         IpcCommand::Quit => trigger_quit(),
         IpcCommand::Ping => {}
     });
@@ -499,9 +631,11 @@ fn generate_tray_icon() -> Option<tray_icon::Icon> {
 }
 
 /// Formats the HKCU Run command value for a given executable path.
+/// Always passes `--daemon` so Windows login starts silently in the system tray
+/// instead of triggering an immediate screenshot overlay on boot.
 #[allow(dead_code)]
 pub fn format_autostart_command(exe_path: &Path) -> String {
-    format!("\"{}\"", exe_path.display())
+    format!("\"{}\" --daemon", exe_path.display())
 }
 
 /// Selects the tray tooltip text based on which global hotkeys registered successfully.
@@ -523,7 +657,7 @@ mod windows_impl {
         hotkey::{Code, HotKey, Modifiers},
         GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     };
-    use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
@@ -541,10 +675,7 @@ mod windows_impl {
     }
 
     fn windows_tray_icon_size() -> u32 {
-        extern "system" {
-            fn GetSystemMetrics(nIndex: i32) -> i32;
-        }
-        const SM_CXSMICON: i32 = 49;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
         let metric = unsafe { GetSystemMetrics(SM_CXSMICON) };
         if metric > 0 {
             (metric as u32).clamp(16, 64)
@@ -627,14 +758,34 @@ mod windows_impl {
     }
 
     pub fn init_daemon() -> DaemonState {
-        // Register Global Hotkeys (PrintScreen and Ctrl+Alt+S) and check results
+        // Load persisted FPS & video save dialog settings
+        let user_cfg = crate::config::load_user_config();
+        let initial_fps = crate::recorder::RecordingFps::from_u32(user_cfg.recording_fps);
+        set_recording_fps(initial_fps);
+        set_ask_save_video_dialog(user_cfg.ask_save_video_dialog);
+
+        // Register Global Hotkeys (PrintScreen, Ctrl+Alt+S, Ctrl+Alt+R, Ctrl+Alt+P)
         let mut prtscn_ok = false;
         let mut ctrl_alt_s_ok = false;
+        let mut record_hotkey_id: Option<u32> = None;
+        let mut pause_hotkey_id: Option<u32> = None;
         let hotkey_manager = if let Ok(manager) = GlobalHotKeyManager::new() {
             let prtscn = HotKey::new(None, Code::PrintScreen);
             let ctrl_alt_s = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyS);
+            let ctrl_alt_r = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyR);
+            let ctrl_alt_p = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP);
             prtscn_ok = manager.register(prtscn).is_ok();
             ctrl_alt_s_ok = manager.register(ctrl_alt_s).is_ok();
+            if manager.register(ctrl_alt_r).is_ok() {
+                record_hotkey_id = Some(ctrl_alt_r.id());
+            } else {
+                eprintln!("LocalShot: Failed to register Ctrl+Alt+R hotkey.");
+            }
+            if manager.register(ctrl_alt_p).is_ok() {
+                pause_hotkey_id = Some(ctrl_alt_p.id());
+            } else {
+                eprintln!("LocalShot: Failed to register Ctrl+Alt+P hotkey.");
+            }
             if !prtscn_ok {
                 eprintln!(
                     "LocalShot: PrintScreen hotkey is already in use; keeping Ctrl+Alt+S active."
@@ -653,20 +804,57 @@ mod windows_impl {
         }
 
         // Handle hotkey press consistently and ignore key repeat via 300ms debounce + overlay guard.
-        GlobalHotKeyEvent::set_event_handler(Some(|event: GlobalHotKeyEvent| {
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
             let _ = std::panic::catch_unwind(|| {
                 if event.state == HotKeyState::Pressed {
-                    trigger_capture();
+                    if record_hotkey_id == Some(event.id) {
+                        trigger_record_full();
+                    } else if pause_hotkey_id == Some(event.id) {
+                        trigger_record_pause();
+                    } else {
+                        trigger_capture();
+                    }
                 }
             });
         }));
 
         // Tray Menu & Icon
-        let user_cfg = crate::config::load_user_config();
         let autostart_initial = is_autostart_enabled();
         let tray_menu = Menu::new();
         let capture_i = MenuItem::new("Take Screenshot (PrtScn)", true, None);
         let full_i = MenuItem::new("Capture Full Screen", true, None);
+        let rec_area_i = MenuItem::new("Record Area (MP4)", true, None);
+        let rec_full_i = MenuItem::new("Record Full Screen (Ctrl+Alt+R)", true, None);
+        let rec_pause_i = MenuItem::new("Pause / Resume Recording (Ctrl+Alt+P)", true, None);
+        let rec_stop_i = MenuItem::new("Stop & Save Recording", true, None);
+        let rec_cancel_i = MenuItem::new("Cancel Recording", true, None);
+        let fps_submenu = Submenu::new("Recording FPS", true);
+        let fps_15_i = CheckMenuItem::new(
+            "15 FPS",
+            true,
+            initial_fps == crate::recorder::RecordingFps::Fps15,
+            None,
+        );
+        let fps_30_i = CheckMenuItem::new(
+            "30 FPS (Default)",
+            true,
+            initial_fps == crate::recorder::RecordingFps::Fps30,
+            None,
+        );
+        let fps_60_i = CheckMenuItem::new(
+            "60 FPS",
+            true,
+            initial_fps == crate::recorder::RecordingFps::Fps60,
+            None,
+        );
+        let _ = fps_submenu.append_items(&[&fps_15_i, &fps_30_i, &fps_60_i]);
+
+        let ask_save_video_i = CheckMenuItem::new(
+            "Ask Where to Save Videos",
+            true,
+            user_cfg.ask_save_video_dialog,
+            None,
+        );
         let autostart_i = CheckMenuItem::new("Start with Windows", true, autostart_initial, None);
         let auto_update_i = CheckMenuItem::new(
             "Auto-check for Updates",
@@ -677,8 +865,17 @@ mod windows_impl {
         let update_i = MenuItem::new("Check for Updates...", true, None);
         let quit_i = MenuItem::new("Quit LocalShot", true, None);
         let _ = tray_menu.append_items(&[
+            &rec_pause_i,
+            &rec_stop_i,
+            &rec_cancel_i,
+            &PredefinedMenuItem::separator(),
             &capture_i,
             &full_i,
+            &PredefinedMenuItem::separator(),
+            &rec_area_i,
+            &rec_full_i,
+            &fps_submenu,
+            &ask_save_video_i,
             &PredefinedMenuItem::separator(),
             &autostart_i,
             &auto_update_i,
@@ -690,6 +887,15 @@ mod windows_impl {
 
         let capture_id = capture_i.id().clone();
         let full_id = full_i.id().clone();
+        let rec_area_id = rec_area_i.id().clone();
+        let rec_full_id = rec_full_i.id().clone();
+        let rec_pause_id = rec_pause_i.id().clone();
+        let rec_stop_id = rec_stop_i.id().clone();
+        let rec_cancel_id = rec_cancel_i.id().clone();
+        let fps_15_id = fps_15_i.id().clone();
+        let fps_30_id = fps_30_i.id().clone();
+        let fps_60_id = fps_60_i.id().clone();
+        let ask_save_video_id = ask_save_video_i.id().clone();
         let autostart_id = autostart_i.id().clone();
         let auto_update_id = auto_update_i.id().clone();
         let update_id = update_i.id().clone();
@@ -710,12 +916,53 @@ mod windows_impl {
                         std::thread::sleep(TRAY_HIDE_DELAY);
                         trigger_full_capture();
                     });
+                } else if event.id == rec_area_id {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(TRAY_HIDE_DELAY);
+                        trigger_record_area();
+                    });
+                } else if event.id == rec_full_id {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(TRAY_HIDE_DELAY);
+                        trigger_record_full();
+                    });
+                } else if event.id == rec_pause_id {
+                    trigger_record_pause();
+                } else if event.id == rec_stop_id {
+                    trigger_record_stop();
+                } else if event.id == rec_cancel_id {
+                    trigger_record_cancel();
+                } else if event.id == fps_15_id {
+                    persist_recording_fps(crate::recorder::RecordingFps::Fps15);
+                    fps_15_i.set_checked(true);
+                    fps_30_i.set_checked(false);
+                    fps_60_i.set_checked(false);
+                } else if event.id == fps_30_id {
+                    persist_recording_fps(crate::recorder::RecordingFps::Fps30);
+                    fps_15_i.set_checked(false);
+                    fps_30_i.set_checked(true);
+                    fps_60_i.set_checked(false);
+                } else if event.id == fps_60_id {
+                    persist_recording_fps(crate::recorder::RecordingFps::Fps60);
+                    fps_15_i.set_checked(false);
+                    fps_30_i.set_checked(false);
+                    fps_60_i.set_checked(true);
+                } else if event.id == ask_save_video_id {
+                    let want_ask = !get_ask_save_video_dialog();
+                    set_ask_save_video_dialog(want_ask);
+                    ask_save_video_i.set_checked(want_ask);
+                    let mut cfg = crate::config::load_user_config();
+                    cfg.ask_save_video_dialog = want_ask;
+                    let _ = crate::config::save_user_config(&cfg);
                 } else if event.id == autostart_id {
-                    let want_enabled = !autostart_state.load(Ordering::SeqCst);
+                    let prev = autostart_state.load(Ordering::SeqCst);
+                    let want_enabled = !prev;
                     if let Err(e) = set_autostart_enabled(want_enabled) {
                         eprintln!("LocalShot: Failed to update Windows autostart: {}", e);
+                        autostart_i.set_checked(prev);
                     } else {
                         autostart_state.store(want_enabled, Ordering::SeqCst);
+                        autostart_i.set_checked(want_enabled);
                     }
                 } else if event.id == auto_update_id {
                     let want_enabled = !auto_update_state.load(Ordering::SeqCst);
@@ -772,7 +1019,7 @@ mod linux_impl {
         hotkey::{Code, HotKey, Modifiers},
         GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     };
-    use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use std::sync::mpsc;
     use tray_icon::TrayIconBuilder;
 
@@ -784,6 +1031,12 @@ mod linux_impl {
     enum TrayAction {
         CaptureArea,
         CaptureFull,
+        RecordArea,
+        RecordFull,
+        RecordPause,
+        RecordStop,
+        RecordCancel,
+        SetFps(crate::recorder::RecordingFps),
         WaylandHelp,
         CheckUpdates,
         Quit,
@@ -804,6 +1057,26 @@ mod linux_impl {
                         TrayAction::CaptureFull => {
                             std::thread::sleep(std::time::Duration::from_millis(140));
                             trigger_full_capture();
+                        }
+                        TrayAction::RecordArea => {
+                            std::thread::sleep(std::time::Duration::from_millis(140));
+                            trigger_record_area();
+                        }
+                        TrayAction::RecordFull => {
+                            std::thread::sleep(std::time::Duration::from_millis(140));
+                            trigger_record_full();
+                        }
+                        TrayAction::RecordPause => {
+                            trigger_record_pause();
+                        }
+                        TrayAction::RecordStop => {
+                            trigger_record_stop();
+                        }
+                        TrayAction::RecordCancel => {
+                            trigger_record_cancel();
+                        }
+                        TrayAction::SetFps(fps) => {
+                            persist_recording_fps(fps);
                         }
                         TrayAction::WaylandHelp => {
                             std::thread::spawn(linux_desktop::show_wayland_help_dialog);
@@ -835,6 +1108,17 @@ mod linux_impl {
                 let tray_menu = Menu::new();
                 let capture_i = MenuItem::new("Take Screenshot (PrtScn)", true, None);
                 let full_i = MenuItem::new("Capture Full Screen", true, None);
+                let rec_area_i = MenuItem::new("Record Area (MP4)", true, None);
+                let rec_full_i = MenuItem::new("Record Full Screen (Ctrl+Alt+R)", true, None);
+                let rec_pause_i = MenuItem::new("⏸ Pause / Resume Recording", true, None);
+                let rec_stop_i = MenuItem::new("⏹ Stop & Save Recording", true, None);
+                let rec_cancel_i = MenuItem::new("✖ Cancel Recording", true, None);
+                let fps_submenu = Submenu::new("Recording FPS", true);
+                let fps_15_i = MenuItem::new("15 FPS", true, None);
+                let fps_30_i = MenuItem::new("30 FPS (Default)", true, None);
+                let fps_60_i = MenuItem::new("60 FPS", true, None);
+                let _ = fps_submenu.append_items(&[&fps_15_i, &fps_30_i, &fps_60_i]);
+
                 let wayland_help_i = if is_wayland {
                     Some(MenuItem::new("Wayland Shortcuts Help...", true, None))
                 } else {
@@ -847,8 +1131,16 @@ mod linux_impl {
                 };
                 let quit_i = MenuItem::new("Quit LocalShot", true, None);
 
+                let _ = tray_menu.append(&rec_pause_i);
+                let _ = tray_menu.append(&rec_stop_i);
+                let _ = tray_menu.append(&rec_cancel_i);
+                let _ = tray_menu.append(&PredefinedMenuItem::separator());
                 let _ = tray_menu.append(&capture_i);
                 let _ = tray_menu.append(&full_i);
+                let _ = tray_menu.append(&PredefinedMenuItem::separator());
+                let _ = tray_menu.append(&rec_area_i);
+                let _ = tray_menu.append(&rec_full_i);
+                let _ = tray_menu.append(&fps_submenu);
                 if let Some(ref item) = wayland_help_i {
                     let _ = tray_menu.append(&PredefinedMenuItem::separator());
                     let _ = tray_menu.append(item);
@@ -862,16 +1154,43 @@ mod linux_impl {
 
                 let capture_id = capture_i.id().clone();
                 let full_id = full_i.id().clone();
+                let rec_area_id = rec_area_i.id().clone();
+                let rec_full_id = rec_full_i.id().clone();
+                let rec_pause_id = rec_pause_i.id().clone();
+                let rec_stop_id = rec_stop_i.id().clone();
+                let rec_cancel_id = rec_cancel_i.id().clone();
+                let fps_15_id = fps_15_i.id().clone();
+                let fps_30_id = fps_30_i.id().clone();
+                let fps_60_id = fps_60_i.id().clone();
                 let wayland_help_id = wayland_help_i.as_ref().map(|i| i.id().clone());
                 let update_id = update_i.as_ref().map(|i| i.id().clone());
                 let quit_id = quit_i.id().clone();
 
                 MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-                    let _ = std::panic::catch_unwind(|| {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         if event.id == capture_id {
                             let _ = tx.send(TrayAction::CaptureArea);
                         } else if event.id == full_id {
                             let _ = tx.send(TrayAction::CaptureFull);
+                        } else if event.id == rec_area_id {
+                            let _ = tx.send(TrayAction::RecordArea);
+                        } else if event.id == rec_full_id {
+                            let _ = tx.send(TrayAction::RecordFull);
+                        } else if event.id == rec_pause_id {
+                            let _ = tx.send(TrayAction::RecordPause);
+                        } else if event.id == rec_stop_id {
+                            let _ = tx.send(TrayAction::RecordStop);
+                        } else if event.id == rec_cancel_id {
+                            let _ = tx.send(TrayAction::RecordCancel);
+                        } else if event.id == fps_15_id {
+                            let _ =
+                                tx.send(TrayAction::SetFps(crate::recorder::RecordingFps::Fps15));
+                        } else if event.id == fps_30_id {
+                            let _ =
+                                tx.send(TrayAction::SetFps(crate::recorder::RecordingFps::Fps30));
+                        } else if event.id == fps_60_id {
+                            let _ =
+                                tx.send(TrayAction::SetFps(crate::recorder::RecordingFps::Fps60));
                         } else if wayland_help_id.as_ref() == Some(&event.id) {
                             let _ = tx.send(TrayAction::WaylandHelp);
                         } else if update_id.as_ref() == Some(&event.id) {
@@ -879,7 +1198,7 @@ mod linux_impl {
                         } else if event.id == quit_id {
                             let _ = tx.send(TrayAction::Quit);
                         }
-                    });
+                    }));
                 }));
 
                 let mut builder = TrayIconBuilder::new()
@@ -904,6 +1223,12 @@ mod linux_impl {
     }
 
     pub fn init_daemon() -> DaemonState {
+        let user_cfg = crate::config::load_user_config();
+        set_recording_fps(crate::recorder::RecordingFps::from_u32(
+            user_cfg.recording_fps,
+        ));
+        set_ask_save_video_dialog(user_cfg.ask_save_video_dialog);
+
         let session = linux_desktop::detect_session();
         let hotkey_manager = if session == LinuxSession::X11 {
             match GlobalHotKeyManager::new() {
@@ -911,14 +1236,20 @@ mod linux_impl {
                     let prtscn = HotKey::new(None, Code::PrintScreen);
                     let ctrl_alt_s =
                         HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyS);
+                    let ctrl_alt_r =
+                        HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyR);
                     let shift_prtscn = HotKey::new(Some(Modifiers::SHIFT), Code::PrintScreen);
                     let full_id = shift_prtscn.id();
+                    let record_id = ctrl_alt_r.id();
 
                     if let Err(e) = manager.register(prtscn) {
                         eprintln!("LocalShot: Failed to register PrintScreen hotkey: {}", e);
                     }
                     if let Err(e) = manager.register(ctrl_alt_s) {
                         eprintln!("LocalShot: Failed to register Ctrl+Alt+S hotkey: {}", e);
+                    }
+                    if let Err(e) = manager.register(ctrl_alt_r) {
+                        eprintln!("LocalShot: Failed to register Ctrl+Alt+R hotkey: {}", e);
                     }
                     if let Err(e) = manager.register(shift_prtscn) {
                         eprintln!(
@@ -932,6 +1263,8 @@ mod linux_impl {
                             if event.state == HotKeyState::Pressed {
                                 if event.id == full_id {
                                     trigger_full_capture();
+                                } else if event.id == record_id {
+                                    trigger_record_full();
                                 } else {
                                     trigger_capture();
                                 }
@@ -1018,6 +1351,18 @@ mod tests {
         );
         assert_eq!(parse_ipc_command("QUIT"), Ok(IpcCommand::Quit));
         assert_eq!(parse_ipc_command("PING\n"), Ok(IpcCommand::Ping));
+        assert_eq!(
+            parse_ipc_command("RECORD_PAUSE\n"),
+            Ok(IpcCommand::RecordPause)
+        );
+        assert_eq!(
+            parse_ipc_command("RECORD_STOP\n"),
+            Ok(IpcCommand::RecordStop)
+        );
+        assert_eq!(
+            parse_ipc_command("RECORD_CANCEL\n"),
+            Ok(IpcCommand::RecordCancel)
+        );
 
         assert!(parse_ipc_command("").is_err());
         assert!(parse_ipc_command("SNAP").is_err());
@@ -1130,7 +1475,7 @@ mod tests {
     fn test_autostart_command_and_hotkey_tooltip() {
         assert_eq!(
             format_autostart_command(Path::new(r"C:\Program Files\LocalShot\localshot.exe")),
-            "\"C:\\Program Files\\LocalShot\\localshot.exe\""
+            "\"C:\\Program Files\\LocalShot\\localshot.exe\" --daemon"
         );
         assert_eq!(tray_tooltip_for_hotkeys(true, true), "LocalShot (PrtScn)");
         assert_eq!(

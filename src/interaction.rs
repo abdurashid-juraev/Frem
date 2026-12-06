@@ -387,6 +387,51 @@ pub fn calculate_toolbar_positions(
     }
 }
 
+/// Computes an optimal logical position for a single floating bar (such as the
+/// video selection bar or recording control bar) OUTSIDE `selection` whenever space permits,
+/// clamped strictly within `screen`.
+pub fn calculate_single_bar_position(
+    selection: RectF,
+    screen: (f32, f32),
+    bar_size: (f32, f32),
+) -> (f32, f32) {
+    let gap = 12.0_f32;
+    let margin = 8.0_f32;
+    let (sw, sh) = screen;
+    let (bw, bh) = bar_size;
+
+    let centered_x =
+        (selection.x + (selection.w - bw) / 2.0).clamp(margin, (sw - bw - margin).max(margin));
+
+    // 1. Prefer below the selection
+    let below_y = selection.y + selection.h + gap;
+    if below_y + bh <= sh - margin {
+        return (centered_x, below_y);
+    }
+    // 2. Otherwise above the selection
+    let above_y = selection.y - gap - bh;
+    if above_y >= margin {
+        return (centered_x, above_y);
+    }
+    // 3. Otherwise to the right of selection
+    let right_x = selection.x + selection.w + gap;
+    let centered_y =
+        (selection.y + (selection.h - bh) / 2.0).clamp(margin, (sh - bh - margin).max(margin));
+    if right_x + bw <= sw - margin {
+        return (right_x, centered_y);
+    }
+    // 4. Otherwise to the left of selection
+    let left_x = selection.x - gap - bw;
+    if left_x >= margin {
+        return (left_x, centered_y);
+    }
+    // 5. Fallback: top-center of screen
+    (
+        ((sw - bw) / 2.0).clamp(0.0, (sw - bw).max(0.0)),
+        margin.min((sh - bh).max(0.0)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

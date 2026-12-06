@@ -130,16 +130,17 @@ pub fn format_changelog(body: &str, max_lines: usize, max_chars: usize) -> Strin
     out
 }
 
-/// Opens a web URL in the system's default browser
+/// Opens a validated HTTPS web URL in the system's default browser without invoking `cmd.exe`.
 pub fn open_browser(url: &str) {
+    if !crate::windows_platform::is_safe_browser_url(url) {
+        eprintln!("LocalShot: Refused to open unsafe browser URL.");
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        if let Err(e) = crate::windows_platform::open_https_url_safe(url) {
+            eprintln!("LocalShot: Failed to open browser: {}", e);
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -149,6 +150,38 @@ pub fn open_browser(url: &str) {
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
+}
+
+/// Removes leftover staged `localshot-update-*.exe` installers older than `max_age`
+/// from the updates cache directory to prevent permanent disk leaks after updates.
+pub fn cleanup_stale_staged_updates(max_age: std::time::Duration) -> usize {
+    let Some(dir) = updates_cache_dir() else {
+        return 0;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("localshot-update-") || !name.ends_with(".exe") {
+            continue;
+        }
+        let is_stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Parses semantic versions like "v0.1.4", "0.1.4", or "1.0.0-rc1" into
@@ -585,6 +618,10 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
     let release_url = json
         .get("html_url")
         .and_then(|v| v.as_str())
+        .filter(|u| {
+            crate::windows_platform::is_safe_browser_url(u)
+                && validate_download_url(u, &["github.com"]).is_ok()
+        })
         .unwrap_or("https://github.com/abdurashid-juraev/Localshot/releases")
         .to_string();
 
@@ -670,10 +707,23 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
 
                 match update_result {
                     Ok(()) => {
+                        if crate::daemon::is_recording_active() {
+                            show_dialog(
+                                use_event_loop,
+                                "LocalShot Update Ready",
+                                "A screen recording is currently active. Please stop and save your recording before installing the update.",
+                                MessageButtons::Ok,
+                                MessageLevel::Warning,
+                            );
+                            let _ = fs::remove_file(&staged_installer);
+                            return;
+                        }
                         if std::process::Command::new(&staged_installer)
                             .spawn()
                             .is_ok()
                         {
+                            crate::daemon::trigger_quit();
+                            std::thread::sleep(std::time::Duration::from_millis(250));
                             std::process::exit(0);
                         }
                     }

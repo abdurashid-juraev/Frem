@@ -1,3 +1,9 @@
+export enum OverlayMode {
+    Screenshot,
+    RecordSelect,
+    Recording,
+}
+
 export struct TouchModifiers {
     control: bool,
     shift: bool,
@@ -207,6 +213,18 @@ export component OverlayWindow inherits Window {
     // Cursor driven dynamically by Rust hit-testing
     in-out property <string> cursor-name: "crosshair";
 
+    // Typed overlay mode replacing stringly-typed mode flags
+    in-out property <OverlayMode> overlay-mode: OverlayMode.Screenshot;
+    // Selected recording FPS (15 / 30 / 60)
+    in-out property <int> recording-fps: 30;
+    // Live recording bar state (used in "recording" cutout mode)
+    in-out property <string> rec-elapsed-text: "00:00";
+    in-out property <string> rec-fps-text: "30 FPS";
+    in-out property <bool> rec-is-paused: false;
+    in-out property <bool> rec-is-finalizing: false;
+    in-out property <length> rec-bar-x: 0px;
+    in-out property <length> rec-bar-y: 0px;
+
     // Dual toolbar positions computed by Rust pure function
     in-out property <bool> show-toolbars: false;
     in-out property <length> vert-toolbar-x: 0px;
@@ -217,6 +235,11 @@ export component OverlayWindow inherits Window {
     callback close-requested();
     callback copy-requested();
     callback save-requested();
+    callback record-requested();
+    callback fps-selected(int);
+    callback rec-pause-toggled();
+    callback rec-stop-requested();
+    callback rec-cancel-requested();
     callback undo-requested();
     callback redo-requested();
     callback tool-selected(string);
@@ -256,31 +279,35 @@ export component OverlayWindow inherits Window {
     no-frame: true;
     always-on-top: true;
 
-    // Desktop background (rendered 1:1; uses tiles if frame exceeds GPU max texture size)
-    if root.bg-tiles.length == 0 : Image {
+    // Desktop background (rendered 1:1; hidden in Recording cutout mode so memory stays zero)
+    if root.overlay-mode != OverlayMode.Recording && root.bg-tiles.length == 0 : Image {
         width: 100%;
         height: 100%;
         source: root.background-image;
         image-rendering: pixelated;
     }
-    for tile in root.bg-tiles : Image {
-        x: tile.x;
-        y: tile.y;
-        width: tile.w;
-        height: tile.h;
-        source: tile.img;
-        image-rendering: pixelated;
+    if root.overlay-mode != OverlayMode.Recording : Rectangle {
+        width: 100%;
+        height: 100%;
+        for tile in root.bg-tiles : Image {
+            x: tile.x;
+            y: tile.y;
+            width: tile.w;
+            height: tile.h;
+            source: tile.img;
+            image-rendering: pixelated;
+        }
     }
 
-    // Dimmed overlay
+    // Dimmed overlay (blocks clicks outside the cutout during Linux X11 cutout recording)
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #00000080;
+        background: root.overlay-mode == OverlayMode.Recording ? #00000099 : #00000080;
     }
 
-    // Single Full-Window Interaction TouchArea
-    TouchArea {
+    // Single Full-Window Interaction TouchArea (active only in selection/screenshot modes)
+    if root.overlay-mode != OverlayMode.Recording : TouchArea {
         width: 100%;
         height: 100%;
         mouse-cursor: root.cursor-name == "crosshair" ? crosshair : (
@@ -323,8 +350,8 @@ export component OverlayWindow inherits Window {
         }
     }
 
-    // Cutout Viewport (1:1 unscaled desktop rendering through cutout)
-    if root.has-selection || root.is-selecting : Rectangle {
+    // Cutout Viewport (1:1 unscaled desktop rendering through cutout in screenshot / record-select)
+    if root.overlay-mode != OverlayMode.Recording && (root.has-selection || root.is-selecting) : Rectangle {
         x: root.sel-x;
         y: root.sel-y;
         width: root.sel-w;
@@ -349,7 +376,7 @@ export component OverlayWindow inherits Window {
         }
 
         // Live annotation preview layer (bounding-box only, transparent background)
-        if root.preview-w > 0px && root.preview-h > 0px : Image {
+        if root.overlay-mode == OverlayMode.Screenshot && root.preview-w > 0px && root.preview-h > 0px : Image {
             x: root.preview-x - root.sel-x;
             y: root.preview-y - root.sel-y;
             width: root.preview-w;
@@ -358,12 +385,169 @@ export component OverlayWindow inherits Window {
             image-rendering: pixelated;
         }
 
-        // Selection border
+        // Selection border (red in record-select, blue in screenshot)
         Rectangle {
             width: 100%;
             height: 100%;
-            border-color: #0088ff;
+            border-color: root.overlay-mode == OverlayMode.RecordSelect ? #ef4444 : #0088ff;
             border-width: 1.5px;
+        }
+    }
+
+    // Active Recording Outer Frame Border (drawn OUTSIDE the OS cutout hole so it never appears in video)
+    if root.overlay-mode == OverlayMode.Recording : Rectangle {
+        x: root.sel-x - 2px;
+        y: root.sel-y - 2px;
+        width: root.sel-w + 4px;
+        height: root.sel-h + 4px;
+        border-color: root.rec-is-finalizing ? #64748b : (root.rec-is-paused ? #f59e0b : #ef4444);
+        border-width: 2px;
+    }
+
+    // Active Recording Embedded Control Bar (sits on dimmed outer curtain, zero drag/button conflict)
+    if root.overlay-mode == OverlayMode.Recording : Rectangle {
+        x: root.rec-bar-x;
+        y: root.rec-bar-y;
+        width: 316px;
+        height: 46px;
+        background: #141821f5;
+        border-radius: 10px;
+        border-color: root.rec-is-finalizing ? #64748b : (root.rec-is-paused ? #f59e0b : #ef4444);
+        border-width: 1.5px;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #000000aa;
+        z: 400;
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 8px;
+            spacing: 8px;
+            alignment: space-between;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 5px;
+                    background: root.rec-is-finalizing ? #94a3b8 : (root.rec-is-paused ? #f59e0b : #ef4444);
+                }
+
+                Text {
+                    text: root.rec-is-finalizing ? "Saving..." : root.rec-elapsed-text;
+                    color: #f8fafc;
+                    font-size: 14px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: ov-fps-lbl.preferred-width + 10px;
+                    height: 20px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 4px;
+                    background: #1e293b;
+                    border-color: #334155;
+                    border-width: 1px;
+
+                    ov-fps-lbl := Text {
+                        text: root.rec-fps-text;
+                        color: #94a3b8;
+                        font-size: 10px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                // Pause / Resume button
+                Rectangle {
+                    width: 34px;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.rec-is-finalizing ? #1e293b88 : (ov-pause-ta.pressed ? #475569 : (ov-pause-ta.has-hover ? #334155 : #1e293b));
+                    border-color: root.rec-is-paused ? #f59e0b : #475569;
+                    border-width: 1px;
+
+                    Text {
+                        text: root.rec-is-paused ? "▶" : "❚❚";
+                        color: root.rec-is-finalizing ? #64748b : (root.rec-is-paused ? #fbbf24 : #e2e8f0);
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    ov-pause-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: !root.rec-is-finalizing;
+                        mouse-cursor: pointer;
+                        clicked => { root.rec-pause-toggled(); }
+                    }
+                }
+
+                // Stop & Save button
+                Rectangle {
+                    width: 60px;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.rec-is-finalizing ? #7f1d1d : (ov-stop-ta.pressed ? #b91c1c : (ov-stop-ta.has-hover ? #dc2626 : #ef4444));
+
+                    Text {
+                        text: root.rec-is-finalizing ? "..." : "Stop";
+                        color: #ffffff;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    ov-stop-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: !root.rec-is-finalizing;
+                        mouse-cursor: pointer;
+                        clicked => { root.rec-stop-requested(); }
+                    }
+                }
+
+                // Cancel button
+                Rectangle {
+                    width: 28px;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.rec-is-finalizing ? transparent : (ov-cancel-ta.pressed ? #ef444455 : (ov-cancel-ta.has-hover ? #ef444433 : transparent));
+
+                    Image {
+                        width: 14px;
+                        height: 14px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/close.svg");
+                        colorize: root.rec-is-finalizing ? #475569 : (ov-cancel-ta.has-hover ? #f87171 : #94a3b8);
+                    }
+
+                    ov-cancel-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: !root.rec-is-finalizing;
+                        mouse-cursor: pointer;
+                        clicked => { root.rec-cancel-requested(); }
+                    }
+                }
+            }
         }
     }
 
@@ -396,6 +580,9 @@ export component OverlayWindow inherits Window {
                 if (event.text == Key.Escape) {
                     root.text-cancel-requested();
                     accept
+                } else if (event.text == Key.Return && event.modifiers.control) {
+                    root.text-commit-requested(root.text-edit-value);
+                    accept
                 } else {
                     reject
                 }
@@ -404,7 +591,7 @@ export component OverlayWindow inherits Window {
     }
 
     // Dimension Badge
-    if (root.has-selection || root.is-selecting) && root.sel-w > 20px && root.sel-h > 20px : Rectangle {
+    if root.overlay-mode != OverlayMode.Recording && (root.has-selection || root.is-selecting) && root.sel-w > 20px && root.sel-h > 20px : Rectangle {
         x: root.sel-x;
         y: root.sel-y > 28px ? root.sel-y - 28px : root.sel-y + 6px;
         width: 104px;
@@ -427,7 +614,7 @@ export component OverlayWindow inherits Window {
     }
 
     // 8-Point Visual Resize Handles (Pure visual representation; hit testing owned by Rust)
-    if root.has-selection && !root.is-selecting && root.active-tool == "select" && root.sel-w > 16px && root.sel-h > 16px : Rectangle {
+    if root.overlay-mode != OverlayMode.Recording && root.has-selection && !root.is-selecting && root.active-tool == "select" && root.sel-w > 16px && root.sel-h > 16px : Rectangle {
         x: root.sel-x;
         y: root.sel-y;
         width: root.sel-w;
@@ -452,9 +639,127 @@ export component OverlayWindow inherits Window {
     }
 
     // ==========================================
-    // DUAL TOOLBAR (Lightshot 1:1 Floating Bars)
+    // VIDEO RECORD SELECTION BAR (record-select mode)
     // ==========================================
-    if root.show-toolbars : Rectangle {
+    if root.show-toolbars && root.overlay-mode == OverlayMode.RecordSelect : Rectangle {
+        x: root.horiz-toolbar-x;
+        y: root.horiz-toolbar-y;
+        width: 320px;
+        height: 46px;
+        background: #141821f2;
+        border-radius: 10px;
+        border-color: #334155;
+        border-width: 1px;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #00000088;
+        z: 350;
+
+        HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 8px;
+            spacing: 6px;
+            alignment: space-between;
+
+            // Cancel button
+            Rectangle {
+                width: 30px;
+                height: 30px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 6px;
+                background: rs-cancel-ta.has-hover ? #ef444433 : transparent;
+
+                Image {
+                    width: 14px;
+                    height: 14px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: @image-url("../assets/icons/close.svg");
+                    colorize: rs-cancel-ta.has-hover ? #f87171 : #94a3b8;
+                }
+
+                rs-cancel-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    clicked => { root.close-requested(); }
+                }
+            }
+
+            // FPS Selector Pills (15 / 30 / 60)
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: center;
+
+                for fps-opt in [15, 30, 60] : Rectangle {
+                    width: 44px;
+                    height: 28px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.recording-fps == fps-opt ? #2563eb : (fps-pill-ta.has-hover ? #334155 : #1e293b);
+                    border-color: root.recording-fps == fps-opt ? #60a5fa : #334155;
+                    border-width: 1px;
+
+                    Text {
+                        text: fps-opt + "p";
+                        color: root.recording-fps == fps-opt ? #ffffff : #cbd5e1;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    fps-pill-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.fps-selected(fps-opt); }
+                    }
+                }
+            }
+
+            // Start Recording CTA button
+            Rectangle {
+                width: 118px;
+                height: 32px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 7px;
+                background: rs-start-ta.pressed ? #b91c1c : (rs-start-ta.has-hover ? #dc2626 : #ef4444);
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: center;
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: #ffffff;
+                    }
+
+                    Text {
+                        text: "Record";
+                        color: #ffffff;
+                        font-size: 12px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+
+                rs-start-ta := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    clicked => { root.record-requested(); }
+                }
+            }
+        }
+    }
+
+    // ==========================================
+    // DUAL TOOLBAR (Lightshot 1:1 Floating Bars — screenshot mode only)
+    // ==========================================
+    if root.show-toolbars && root.overlay-mode == OverlayMode.Screenshot : Rectangle {
         // --- VERTICAL TOOLBAR ---
         Rectangle {
             x: root.vert-toolbar-x;
@@ -772,7 +1077,7 @@ export component OverlayWindow inherits Window {
         Rectangle {
             x: root.horiz-toolbar-x;
             y: root.horiz-toolbar-y;
-            width: 156px;
+            width: 200px;
             height: 46px;
             background: #1e222bcc;
             border-radius: 10px;
@@ -799,6 +1104,15 @@ export component OverlayWindow inherits Window {
                     hover-tint: #ef444433;
                     hover-icon-color: #f87171;
                     clicked => { root.close-requested(); }
+                }
+                ToolButton {
+                    icon: @image-url("../assets/icons/record.svg");
+                    tooltip-title: "Record Video (MP4)";
+                    tooltip-shortcut: "Ctrl+R";
+                    tooltip-side: "top";
+                    hover-tint: #ef444433;
+                    hover-icon-color: #f87171;
+                    clicked => { root.record-requested(); }
                 }
                 ToolButton {
                     icon: @image-url("../assets/icons/save.svg");
@@ -870,5 +1184,204 @@ export component OverlayWindow inherits Window {
                 accept
             }
         }
+    }
+}
+
+export component RecordingBar inherits Window {
+    title: "LocalShot — Recording";
+    no-frame: true;
+    always-on-top: true;
+    width: 320px;
+    height: 48px;
+    background: #141821;
+
+    in-out property <string> elapsed-text: "00:00";
+    in-out property <string> fps-text: "30 FPS";
+    in-out property <bool> is-paused: false;
+    in-out property <bool> is-finalizing: false;
+
+    callback pause-toggled();
+    callback stop-requested();
+    callback cancel-requested();
+    callback drag-started();
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #141821;
+        border-color: root.is-finalizing ? #64748b : (root.is-paused ? #f59e0b : #ef4444);
+        border-width: 2px;
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 8px;
+            spacing: 8px;
+            alignment: space-between;
+
+            // Left: dedicated fixed-width drag handle region (status dot + timer + FPS badge)
+            // Isolated from buttons so drag_window() NEVER steals button clicks.
+            Rectangle {
+                width: 158px;
+                height: 100%;
+                background: transparent;
+
+                TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: grab;
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                            root.drag-started();
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Rectangle {
+                        width: 10px;
+                        height: 10px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 5px;
+                        background: root.is-finalizing ? #94a3b8 : (root.is-paused ? #f59e0b : #ef4444);
+                    }
+
+                    Text {
+                        text: root.is-finalizing ? "Saving..." : root.elapsed-text;
+                        color: #f8fafc;
+                        font-size: 14px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    Rectangle {
+                        width: fps-lbl.preferred-width + 10px;
+                        height: 20px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: #1e293b;
+                        border-color: #334155;
+                        border-width: 1px;
+
+                        fps-lbl := Text {
+                            text: root.fps-text;
+                            color: #94a3b8;
+                            font-size: 10px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+
+            // Right: Pause/Resume, Stop, Cancel (completely separate from drag TouchArea)
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: end;
+
+                // Pause / Resume button
+                pause-btn := Rectangle {
+                    width: 34px;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.is-finalizing ? #1e293b88 : (pause-ta.pressed ? #475569 : (pause-ta.has-hover ? #334155 : #1e293b));
+                    border-color: root.is-paused ? #f59e0b : #475569;
+                    border-width: 1px;
+
+                    Text {
+                        text: root.is-paused ? "▶" : "❚❚";
+                        color: root.is-finalizing ? #64748b : (root.is-paused ? #fbbf24 : #e2e8f0);
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    pause-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: !root.is-finalizing;
+                        mouse-cursor: pointer;
+                        clicked => { root.pause-toggled(); }
+                    }
+                }
+
+                // Stop & Save button
+                stop-btn := Rectangle {
+                    width: 60px;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.is-finalizing ? #7f1d1d : (stop-ta.pressed ? #b91c1c : (stop-ta.has-hover ? #dc2626 : #ef4444));
+
+                    Text {
+                        text: root.is-finalizing ? "..." : "Stop";
+                        color: #ffffff;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    stop-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: !root.is-finalizing;
+                        mouse-cursor: pointer;
+                        clicked => { root.stop-requested(); }
+                    }
+                }
+
+                // Cancel button
+                cancel-btn := Rectangle {
+                    width: 28px;
+                    height: 30px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 6px;
+                    background: root.is-finalizing ? transparent : (cancel-ta.pressed ? #ef444455 : (cancel-ta.has-hover ? #ef444433 : transparent));
+
+                    Image {
+                        width: 14px;
+                        height: 14px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        source: @image-url("../assets/icons/close.svg");
+                        colorize: root.is-finalizing ? #475569 : (cancel-ta.has-hover ? #f87171 : #94a3b8);
+                    }
+
+                    cancel-ta := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: !root.is-finalizing;
+                        mouse-cursor: pointer;
+                        clicked => { root.cancel-requested(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Click-through, transparent recording boundary indicator (used on Windows alongside
+/// the floating RecordingBar so users can click any window on screen while recording).
+export component RecordingBorderWindow inherits Window {
+    title: "LocalShot — Recording Frame";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+
+    in-out property <bool> is-paused: false;
+    in-out property <bool> is-finalizing: false;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        border-color: root.is-finalizing ? #64748b : (root.is-paused ? #f59e0b : #ef4444);
+        border-width: 2px;
     }
 }

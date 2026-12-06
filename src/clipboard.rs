@@ -148,30 +148,25 @@ pub fn copy_rgba_oneshot(image: &RgbaImage) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn publish_windows_png_format(image: &RgbaImage) -> Result<(), String> {
-    use crate::config::{encode_image_bytes, SaveFormat};
-    use std::ffi::c_void;
+    use localshot::config::encode_png_fast;
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use zeroize::Zeroize;
 
-    let png_bytes = encode_image_bytes(image, SaveFormat::Png).map_err(|e| e.to_string())?;
+    let mut png_bytes = encode_png_fast(image).map_err(|e| e.to_string())?;
     if png_bytes.is_empty() {
         return Err("Encoded PNG buffer is empty".to_string());
-    }
-
-    const GMEM_MOVEABLE: u32 = 0x0002;
-
-    extern "system" {
-        fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
-        fn OpenClipboard(hWndNewOwner: *mut c_void) -> i32;
-        fn CloseClipboard() -> i32;
-        fn SetClipboardData(uFormat: u32, hMem: *mut c_void) -> *mut c_void;
-        fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut c_void;
-        fn GlobalLock(hMem: *mut c_void) -> *mut u8;
-        fn GlobalUnlock(hMem: *mut c_void) -> i32;
-        fn GlobalFree(hMem: *mut c_void) -> *mut c_void;
     }
 
     let format_name: Vec<u16> = "PNG\0".encode_utf16().collect();
     let png_format = unsafe { RegisterClipboardFormatW(format_name.as_ptr()) };
     if png_format == 0 {
+        png_bytes.zeroize();
         return Err("RegisterClipboardFormatW(\"PNG\") failed".to_string());
     }
 
@@ -184,6 +179,7 @@ fn publish_windows_png_format(image: &RgbaImage) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     if !opened {
+        png_bytes.zeroize();
         return Err("OpenClipboard failed".to_string());
     }
 
@@ -192,7 +188,7 @@ fn publish_windows_png_format(image: &RgbaImage) -> Result<(), String> {
         if hmem.is_null() {
             return Err("GlobalAlloc failed for PNG clipboard data".to_string());
         }
-        let ptr = unsafe { GlobalLock(hmem) };
+        let ptr = unsafe { GlobalLock(hmem) as *mut u8 };
         if ptr.is_null() {
             unsafe { GlobalFree(hmem) };
             return Err("GlobalLock failed".to_string());
@@ -201,13 +197,14 @@ fn publish_windows_png_format(image: &RgbaImage) -> Result<(), String> {
             std::ptr::copy_nonoverlapping(png_bytes.as_ptr(), ptr, png_bytes.len());
             GlobalUnlock(hmem);
         }
-        if unsafe { SetClipboardData(png_format, hmem) }.is_null() {
+        if unsafe { SetClipboardData(png_format, hmem as HANDLE) }.is_null() {
             unsafe { GlobalFree(hmem) };
             return Err("SetClipboardData(\"PNG\") failed".to_string());
         }
         Ok(())
     })();
 
+    png_bytes.zeroize();
     unsafe {
         CloseClipboard();
     }

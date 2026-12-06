@@ -34,15 +34,8 @@ impl ScreenCapturer for HardwareScreenCapturer {
 pub fn get_cursor_pos() -> Option<(i32, i32)> {
     #[cfg(target_os = "windows")]
     {
-        #[repr(C)]
-        #[allow(clippy::upper_case_acronyms)]
-        struct POINT {
-            x: i32,
-            y: i32,
-        }
-        extern "system" {
-            fn GetCursorPos(lpPoint: *mut POINT) -> i32;
-        }
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
         let mut pt = POINT { x: 0, y: 0 };
         if unsafe { GetCursorPos(&mut pt) } != 0 {
             Some((pt.x, pt.y))
@@ -69,9 +62,18 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
-/// Captures the monitor under the cursor (falling back to primary or first available monitor).
-/// Handles negative monitor origins (monitors positioned left of or above primary).
-pub fn capture_screen() -> Result<CapturedFrame, Box<dyn Error>> {
+/// `Send`-safe raw capture result (without UI-thread `slint::Image`) for background-thread capture.
+pub struct RawCapturedFrame {
+    pub raw_image: RgbaImage,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Captures the monitor under the cursor (falling back to primary or first available monitor)
+/// as a `Send`-safe raw RGBA buffer + monitor bounds, without creating any UI-thread `slint::Image`.
+pub fn capture_raw_screen() -> Result<RawCapturedFrame, Box<dyn Error>> {
     let monitors = Monitor::all()?;
     if monitors.is_empty() {
         return Err("No monitor detected on system for screen capture".into());
@@ -89,24 +91,43 @@ pub fn capture_screen() -> Result<CapturedFrame, Box<dyn Error>> {
     let y = monitor.y();
     let raw_image = monitor.capture_image()?;
     if is_all_black_frame(&raw_image) {
-        return Err("Captured frame is completely black (possible Xwayland or protected/DRM content restriction). On Wayland, run LocalShot natively without Xwayland and grant screen-sharing permission.".into());
+        #[cfg(target_os = "windows")]
+        let msg = "Captured frame is completely black (possible DRM/protected content, UAC secure desktop, or exclusive fullscreen window).";
+        #[cfg(not(target_os = "windows"))]
+        let msg = "Captured frame is completely black (possible Xwayland or protected/DRM content restriction). On Wayland, run LocalShot natively without Xwayland and grant screen-sharing permission.";
+        return Err(msg.into());
     }
     let (width, height) = raw_image.dimensions();
-
-    let slint_image = if width <= MAX_SAFE_TEXTURE_DIM && height <= MAX_SAFE_TEXTURE_DIM {
-        Some(rgba_to_slint_image(&raw_image))
-    } else {
-        None
-    };
-
-    Ok(CapturedFrame {
+    Ok(RawCapturedFrame {
         raw_image,
-        slint_image,
         x,
         y,
         width,
         height,
     })
+}
+
+/// Converts a raw captured frame into a UI-ready [`CapturedFrame`] on the Slint UI thread.
+pub fn frame_from_raw(raw: RawCapturedFrame) -> CapturedFrame {
+    let slint_image = if raw.width <= MAX_SAFE_TEXTURE_DIM && raw.height <= MAX_SAFE_TEXTURE_DIM {
+        Some(rgba_to_slint_image(&raw.raw_image))
+    } else {
+        None
+    };
+    CapturedFrame {
+        raw_image: raw.raw_image,
+        slint_image,
+        x: raw.x,
+        y: raw.y,
+        width: raw.width,
+        height: raw.height,
+    }
+}
+
+/// Captures the monitor under the cursor (falling back to primary or first available monitor).
+/// Handles negative monitor origins (monitors positioned left of or above primary).
+pub fn capture_screen() -> Result<CapturedFrame, Box<dyn Error>> {
+    Ok(frame_from_raw(capture_raw_screen()?))
 }
 
 /// Detects an all-black frame (every pixel has R=0, G=0, B=0), which commonly

@@ -27,6 +27,8 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 WizardResizable=no
+CloseApplications=force
+CloseApplicationsFilter=localshot.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -42,7 +44,13 @@ Source: "assets\icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icon.ico"; Tasks: desktopicon
-Name: "{commonstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--daemon"; Tasks: startupicon
+
+[Registry]
+; Unified HKCU Run entry synchronized 1:1 with LocalShot's Tray "Start with Windows" toggle
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LocalShot"; ValueData: """{app}\{#MyAppExeName}"" --daemon"; Flags: uninsdeletevalue; Tasks: startupicon
+
+[UninstallRun]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--quit"; Flags: runhidden; RunOnceId: "QuitLocalShotDaemon"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--daemon"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

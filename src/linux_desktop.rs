@@ -229,6 +229,164 @@ fn find_x11_window_by_pid(
     None
 }
 
+/// Computes up to 4 non-overlapping curtain rectangles covering `(0, 0, screen_w, screen_h)`
+/// EXCEPT the inner hole `(hole_x, hole_y, hole_w, hole_h)`.
+pub use crate::geometry::compute_cutout_curtain_rects;
+
+#[cfg(target_os = "linux")]
+mod x11_shape {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct XcbRectangle {
+        pub x: i16,
+        pub y: i16,
+        pub width: u16,
+        pub height: u16,
+    }
+
+    type XcbShapeRectanglesFn = unsafe extern "C" fn(
+        conn: *mut c_void,
+        operation: u8,
+        destination_kind: u8,
+        ordering: u8,
+        destination_window: u32,
+        x_offset: i16,
+        y_offset: i16,
+        rectangles_len: u32,
+        rectangles: *const XcbRectangle,
+    ) -> u32;
+
+    const XCB_SHAPE_SO_SET: u8 = 0;
+    const XCB_SHAPE_SK_BOUNDING: u8 = 0;
+    const XCB_SHAPE_SK_INPUT: u8 = 2;
+    const XCB_CLIP_ORDERING_UNSORTED: u8 = 0;
+
+    static SHAPE_FN: OnceLock<Option<XcbShapeRectanglesFn>> = OnceLock::new();
+
+    fn load_shape_fn() -> Option<XcbShapeRectanglesFn> {
+        *SHAPE_FN.get_or_init(|| {
+            extern "C" {
+                fn dlopen(filename: *const std::ffi::c_char, flags: i32) -> *mut c_void;
+                fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
+            }
+            const RTLD_LAZY: i32 = 1;
+            const RTLD_LOCAL: i32 = 0;
+            // Intentionally kept loaded for process lifetime inside OnceLock (loaded once, never leaked).
+            let handle = unsafe { dlopen(c"libxcb-shape.so.0".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+            if handle.is_null() {
+                return None;
+            }
+            let sym = unsafe { dlsym(handle, c"xcb_shape_rectangles".as_ptr()) };
+            if sym.is_null() {
+                return None;
+            }
+            Some(unsafe { std::mem::transmute::<*mut c_void, XcbShapeRectanglesFn>(sym) })
+        })
+    }
+
+    pub fn apply_window_rects(
+        conn: &xcb::Connection,
+        win: xcb::x::Window,
+        rects: &[(i32, i32, u32, u32)],
+    ) -> bool {
+        let Some(shape_fn) = load_shape_fn() else {
+            return false;
+        };
+        let xcb_rects: Vec<XcbRectangle> = rects
+            .iter()
+            .filter_map(|&(x, y, w, h)| {
+                Some(XcbRectangle {
+                    x: i16::try_from(x).ok()?,
+                    y: i16::try_from(y).ok()?,
+                    width: u16::try_from(w).ok()?,
+                    height: u16::try_from(h).ok()?,
+                })
+            })
+            .collect();
+        let raw_conn = conn.get_raw_conn() as *mut c_void;
+        let win_id = xcb::Xid::resource_id(&win);
+        unsafe {
+            shape_fn(
+                raw_conn,
+                XCB_SHAPE_SO_SET,
+                XCB_SHAPE_SK_BOUNDING,
+                XCB_CLIP_ORDERING_UNSORTED,
+                win_id,
+                0,
+                0,
+                xcb_rects.len() as u32,
+                xcb_rects.as_ptr(),
+            );
+            shape_fn(
+                raw_conn,
+                XCB_SHAPE_SO_SET,
+                XCB_SHAPE_SK_INPUT,
+                XCB_CLIP_ORDERING_UNSORTED,
+                win_id,
+                0,
+                0,
+                xcb_rects.len() as u32,
+                xcb_rects.as_ptr(),
+            );
+        }
+        let _ = conn.flush();
+        true
+    }
+}
+
+/// Applies an X11 `XShape` bounding + input cutout to the overlay window so the inner
+/// recording rectangle is completely transparent and click-through while the outside
+/// remains dimmed and blocks clicks. Returns `true` on success.
+#[cfg(target_os = "linux")]
+pub fn set_x11_overlay_cutout(
+    screen_w: u32,
+    screen_h: u32,
+    hole_x: i32,
+    hole_y: i32,
+    hole_w: u32,
+    hole_h: u32,
+) -> bool {
+    let rects = compute_cutout_curtain_rects(screen_w, screen_h, hole_x, hole_y, hole_w, hole_h);
+    if rects.is_empty() {
+        return false;
+    }
+    apply_x11_overlay_shape_rects(&rects)
+}
+
+/// Restores the X11 overlay window shape to cover the entire `(0, 0, screen_w, screen_h)` area.
+#[cfg(target_os = "linux")]
+pub fn clear_x11_overlay_cutout(screen_w: u32, screen_h: u32) {
+    let _ = apply_x11_overlay_shape_rects(&[(0, 0, screen_w, screen_h)]);
+}
+
+#[cfg(target_os = "linux")]
+fn apply_x11_overlay_shape_rects(rects: &[(i32, i32, u32, u32)]) -> bool {
+    use xcb::x;
+    let Ok((conn, screen_num)) = xcb::Connection::connect(None) else {
+        return false;
+    };
+    let setup = conn.get_setup();
+    let Some(screen) = setup.roots().nth(screen_num as usize) else {
+        return false;
+    };
+    let root = screen.root();
+    let cookie = conn.send_request(&x::InternAtom {
+        only_if_exists: false,
+        name: b"_NET_WM_PID",
+    });
+    let Ok(reply) = conn.wait_for_reply(cookie) else {
+        return false;
+    };
+    let pid = std::process::id();
+    let Some(win) = find_x11_window_by_pid(&conn, root, reply.atom(), pid) else {
+        return false;
+    };
+    x11_shape::apply_window_rects(&conn, win, rects)
+}
+
 /// Optional XDG GlobalShortcuts portal registration (behind `portal-shortcuts` feature).
 #[cfg(all(target_os = "linux", feature = "portal-shortcuts"))]
 #[allow(dead_code)]
@@ -294,5 +452,22 @@ mod tests {
         assert!(text.contains("Sway"));
         assert!(text.contains("Hyprland"));
         assert!(text.contains("localshot --area"));
+    }
+
+    #[test]
+    fn test_compute_cutout_curtain_rects() {
+        let rects = compute_cutout_curtain_rects(1920, 1080, 200, 100, 800, 600);
+        assert_eq!(rects.len(), 4);
+        // Top: (0, 0, 1920, 100)
+        assert_eq!(rects[0], (0, 0, 1920, 100));
+        // Bottom: (0, 700, 1920, 380)
+        assert_eq!(rects[1], (0, 700, 1920, 380));
+        // Left: (0, 100, 200, 600)
+        assert_eq!(rects[2], (0, 100, 200, 600));
+        // Right: (1000, 100, 920, 600)
+        assert_eq!(rects[3], (1000, 100, 920, 600));
+
+        // Full screen hole -> 0 curtain rects (signals fallback to standalone bar)
+        assert!(compute_cutout_curtain_rects(1920, 1080, 0, 0, 1920, 1080).is_empty());
     }
 }

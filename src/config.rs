@@ -141,6 +141,22 @@ pub fn ensure_supported_extension(path: &Path) -> PathBuf {
     }
 }
 
+/// Encodes an `RgbaImage` to PNG bytes using fast compression (`CompressionType::Fast` + `Sub` filter),
+/// ~3-4x faster than default PNG encoding for low-latency clipboard publishing.
+pub fn encode_png_fast(img: &RgbaImage) -> Result<Vec<u8>, image::ImageError> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let mut buf = Vec::new();
+    let encoder = PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::Sub);
+    encoder.write_image(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(buf)
+}
+
 /// Encodes an `RgbaImage` to bytes in the requested format (JPEG drops the alpha channel).
 pub fn encode_image_bytes(img: &RgbaImage, fmt: SaveFormat) -> Result<Vec<u8>, image::ImageError> {
     let mut buf = Vec::new();
@@ -294,6 +310,49 @@ pub fn default_filename() -> String {
     format!("LocalShot_{}.png", now.format("%Y-%m-%d_%H%M%S"))
 }
 
+/// Returns the default video save directory (`Videos/LocalShot` -> `Videos` -> `default_save_dir`).
+pub fn default_video_save_dir() -> PathBuf {
+    if let Some(videos) = dirs::video_dir() {
+        let localshot = videos.join("LocalShot");
+        if localshot.is_dir() || fs::create_dir_all(&localshot).is_ok() {
+            return localshot;
+        }
+        return videos;
+    }
+    default_save_dir()
+}
+
+/// Generates human-readable local-time MP4 filename: Recording_YYYY-MM-DD_HHMMSS.mp4
+pub fn default_recording_filename() -> String {
+    let now = chrono::Local::now();
+    format!("Recording_{}.mp4", now.format("%Y-%m-%d_%H%M%S"))
+}
+
+/// Ensures the given path ends with `.mp4` (case-insensitive).
+pub fn ensure_mp4_extension(path: &Path) -> PathBuf {
+    let is_mp4 = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
+    if is_mp4 {
+        return path.to_path_buf();
+    }
+    let mut out = path.to_path_buf();
+    let mut name = out
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if name.is_empty() {
+        name = default_recording_filename();
+    } else {
+        name.push_str(".mp4");
+    }
+    out.set_file_name(name);
+    out
+}
+
 /// Converts HSV (`h` in 0..360, `s` in 0..=1, `v` in 0..=1) to opaque `[R, G, B, 255]`.
 pub fn hsv_to_rgba(h: f32, s: f32, v: f32) -> [u8; 4] {
     let h = h.rem_euclid(360.0);
@@ -372,6 +431,9 @@ pub fn format_hex_color(rgba: [u8; 4]) -> String {
 pub struct UserConfig {
     pub auto_update_check: bool,
     pub hotkey_conflict_warned: bool,
+    pub recording_fps: u32,
+    pub ask_save_video_dialog: bool,
+    pub wayland_restore_token: Option<String>,
 }
 
 impl Default for UserConfig {
@@ -379,6 +441,9 @@ impl Default for UserConfig {
         Self {
             auto_update_check: true,
             hotkey_conflict_warned: false,
+            recording_fps: 30,
+            ask_save_video_dialog: false,
+            wayland_restore_token: None,
         }
     }
 }
@@ -400,6 +465,22 @@ pub fn parse_user_config(raw: &str) -> UserConfig {
         if let Some(v) = val.get("hotkey_conflict_warned").and_then(|v| v.as_bool()) {
             cfg.hotkey_conflict_warned = v;
         }
+        if let Some(v) = val.get("recording_fps").and_then(|v| v.as_u64()) {
+            if matches!(v, 15 | 30 | 60) {
+                cfg.recording_fps = v as u32;
+            }
+        }
+        if let Some(v) = val.get("ask_save_video_dialog").and_then(|v| v.as_bool()) {
+            cfg.ask_save_video_dialog = v;
+        }
+        if let Some(tok) = val
+            .get("wayland_restore_token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.wayland_restore_token = Some(tok.to_string());
+        }
     }
     cfg
 }
@@ -409,6 +490,9 @@ pub fn serialize_user_config(cfg: &UserConfig) -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "auto_update_check": cfg.auto_update_check,
         "hotkey_conflict_warned": cfg.hotkey_conflict_warned,
+        "recording_fps": cfg.recording_fps,
+        "ask_save_video_dialog": cfg.ask_save_video_dialog,
+        "wayland_restore_token": cfg.wayland_restore_token,
     }))
     .unwrap_or_else(|_| "{}".to_string())
 }
@@ -424,7 +508,7 @@ pub fn load_user_config() -> UserConfig {
     }
 }
 
-/// Saves `UserConfig` to disk, creating parent directories if needed.
+/// Atomically saves `UserConfig` to disk (temp file + sync + rename) so crashes never corrupt `config.json`.
 pub fn save_user_config(cfg: &UserConfig) -> std::io::Result<()> {
     let Some(path) = user_config_path() else {
         return Err(std::io::Error::new(
@@ -432,10 +516,26 @@ pub fn save_user_config(cfg: &UserConfig) -> std::io::Result<()> {
             "config directory unavailable",
         ));
     };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let data = serialize_user_config(cfg);
+    let (tmp_path, mut file) = create_temp_file_in_dir(parent)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(data.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    fs::write(&path, serialize_user_config(cfg))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -539,8 +639,19 @@ mod tests {
         let custom = UserConfig {
             auto_update_check: false,
             hotkey_conflict_warned: true,
+            recording_fps: 60,
+            ask_save_video_dialog: true,
+            wayland_restore_token: Some("tok-123".to_string()),
         };
         let raw = serialize_user_config(&custom);
         assert_eq!(parse_user_config(&raw), custom);
+        assert_eq!(
+            ensure_mp4_extension(Path::new("demo")),
+            PathBuf::from("demo.mp4")
+        );
+        assert_eq!(
+            ensure_mp4_extension(Path::new("demo.MP4")),
+            PathBuf::from("demo.MP4")
+        );
     }
 }
