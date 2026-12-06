@@ -43,17 +43,18 @@ mod win_impl {
         GetCurrentThreadId, OpenProcessToken, SetWaitableTimer, WaitForSingleObject,
         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::Shell::{
         ShellExecuteW, Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
         NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowLongPtrW,
-        GetWindowThreadProcessId, RegisterClassW, SetFocus, SetForegroundWindow,
-        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_MESSAGE,
-        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        GetWindowThreadProcessId, RegisterClassW, SetForegroundWindow, SetWindowDisplayAffinity,
+        SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_MESSAGE, HWND_TOPMOST, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
+        WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     const TIMER_ALL_ACCESS: u32 = 0x001F_0003;

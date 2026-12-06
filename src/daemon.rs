@@ -674,6 +674,37 @@ mod windows_impl {
         pub _tray_icon: Option<TrayIcon>,
     }
 
+    struct TrayCheckItems {
+        fps_15: CheckMenuItem,
+        fps_30: CheckMenuItem,
+        fps_60: CheckMenuItem,
+        ask_save_video: CheckMenuItem,
+        autostart: CheckMenuItem,
+    }
+
+    thread_local! {
+        static TRAY_CHECK_ITEMS: std::cell::RefCell<Option<TrayCheckItems>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn sync_fps_menu_checks(fps: crate::recorder::RecordingFps) {
+        let _ = slint::invoke_from_event_loop(move || {
+            TRAY_CHECK_ITEMS.with(|cell| {
+                if let Some(items) = cell.borrow().as_ref() {
+                    items
+                        .fps_15
+                        .set_checked(fps == crate::recorder::RecordingFps::Fps15);
+                    items
+                        .fps_30
+                        .set_checked(fps == crate::recorder::RecordingFps::Fps30);
+                    items
+                        .fps_60
+                        .set_checked(fps == crate::recorder::RecordingFps::Fps60);
+                }
+            });
+        });
+    }
+
     fn windows_tray_icon_size() -> u32 {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
         let metric = unsafe { GetSystemMetrics(SM_CXSMICON) };
@@ -904,6 +935,16 @@ mod windows_impl {
         let autostart_state = Arc::new(AtomicBool::new(autostart_initial));
         let auto_update_state = Arc::new(AtomicBool::new(user_cfg.auto_update_check));
 
+        TRAY_CHECK_ITEMS.with(|cell| {
+            *cell.borrow_mut() = Some(TrayCheckItems {
+                fps_15: fps_15_i,
+                fps_30: fps_30_i,
+                fps_60: fps_60_i,
+                ask_save_video: ask_save_video_i,
+                autostart: autostart_i,
+            });
+        });
+
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if event.id == capture_id {
@@ -934,36 +975,43 @@ mod windows_impl {
                     trigger_record_cancel();
                 } else if event.id == fps_15_id {
                     persist_recording_fps(crate::recorder::RecordingFps::Fps15);
-                    fps_15_i.set_checked(true);
-                    fps_30_i.set_checked(false);
-                    fps_60_i.set_checked(false);
+                    sync_fps_menu_checks(crate::recorder::RecordingFps::Fps15);
                 } else if event.id == fps_30_id {
                     persist_recording_fps(crate::recorder::RecordingFps::Fps30);
-                    fps_15_i.set_checked(false);
-                    fps_30_i.set_checked(true);
-                    fps_60_i.set_checked(false);
+                    sync_fps_menu_checks(crate::recorder::RecordingFps::Fps30);
                 } else if event.id == fps_60_id {
                     persist_recording_fps(crate::recorder::RecordingFps::Fps60);
-                    fps_15_i.set_checked(false);
-                    fps_30_i.set_checked(false);
-                    fps_60_i.set_checked(true);
+                    sync_fps_menu_checks(crate::recorder::RecordingFps::Fps60);
                 } else if event.id == ask_save_video_id {
                     let want_ask = !get_ask_save_video_dialog();
                     set_ask_save_video_dialog(want_ask);
-                    ask_save_video_i.set_checked(want_ask);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        TRAY_CHECK_ITEMS.with(|cell| {
+                            if let Some(items) = cell.borrow().as_ref() {
+                                items.ask_save_video.set_checked(want_ask);
+                            }
+                        });
+                    });
                     let mut cfg = crate::config::load_user_config();
                     cfg.ask_save_video_dialog = want_ask;
                     let _ = crate::config::save_user_config(&cfg);
                 } else if event.id == autostart_id {
                     let prev = autostart_state.load(Ordering::SeqCst);
                     let want_enabled = !prev;
-                    if let Err(e) = set_autostart_enabled(want_enabled) {
+                    let checked = if let Err(e) = set_autostart_enabled(want_enabled) {
                         eprintln!("LocalShot: Failed to update Windows autostart: {}", e);
-                        autostart_i.set_checked(prev);
+                        prev
                     } else {
                         autostart_state.store(want_enabled, Ordering::SeqCst);
-                        autostart_i.set_checked(want_enabled);
-                    }
+                        want_enabled
+                    };
+                    let _ = slint::invoke_from_event_loop(move || {
+                        TRAY_CHECK_ITEMS.with(|cell| {
+                            if let Some(items) = cell.borrow().as_ref() {
+                                items.autostart.set_checked(checked);
+                            }
+                        });
+                    });
                 } else if event.id == auto_update_id {
                     let want_enabled = !auto_update_state.load(Ordering::SeqCst);
                     auto_update_state.store(want_enabled, Ordering::SeqCst);

@@ -551,6 +551,11 @@ impl FrameCapturer for WinGdiRegionCapturer {
     }
 
     fn capture_rgba(&mut self, rgba_out: &mut Vec<u8>) -> Result<(), String> {
+        let region_x = self.region.x;
+        let region_y = self.region.y;
+        let region_w = self.region.width as i32;
+        let region_h = self.region.height as i32;
+
         let mut bitblt_ok = {
             let h = self.ensure_handles()?;
             unsafe {
@@ -558,11 +563,11 @@ impl FrameCapturer for WinGdiRegionCapturer {
                     h.mem_dc,
                     0,
                     0,
-                    self.region.width as i32,
-                    self.region.height as i32,
+                    region_w,
+                    region_h,
                     h.screen_dc,
-                    self.region.x,
-                    self.region.y,
+                    region_x,
+                    region_y,
                     SRCCOPY,
                 ) != 0
             }
@@ -577,11 +582,11 @@ impl FrameCapturer for WinGdiRegionCapturer {
                         h.mem_dc,
                         0,
                         0,
-                        self.region.width as i32,
-                        self.region.height as i32,
+                        region_w,
+                        region_h,
                         h.screen_dc,
-                        self.region.x,
-                        self.region.y,
+                        region_x,
+                        region_y,
                         SRCCOPY,
                     ) != 0
                 };
