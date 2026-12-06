@@ -28,6 +28,7 @@ use slint::winit_030::WinitWindowAccessor;
 use slint::{PhysicalPosition, PhysicalSize};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use zeroize::Zeroize;
 
@@ -247,7 +248,7 @@ fn sync_selection_to_overlay(overlay: &OverlayWindow, state: &AppState) {
             overlay.set_horiz_toolbar_y(by);
             overlay.set_show_toolbars(true);
         } else {
-            let vert_size = (48.0, 492.0);
+            let vert_size = (48.0, 500.0);
             let horiz_size = (200.0, 46.0);
 
             let pos = interaction::calculate_toolbar_positions(
@@ -490,6 +491,7 @@ fn apply_captured_frame(
     overlay.set_can_undo(false);
     overlay.set_can_redo(false);
     overlay.set_show_color_picker(false);
+    overlay.set_show_thickness_picker(false);
     overlay.set_text_editing(false);
     overlay.set_text_edit_value("".into());
     overlay.set_active_draw_color(slint::Color::from_argb_u8(
@@ -796,6 +798,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pending_text_pos: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
     let recorder_ctrl = Arc::new(RecorderController::new());
     let active_cutout_screen: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
+    let quit_after_save = Arc::new(AtomicBool::new(false));
+    let quit_prompt_open = Arc::new(AtomicBool::new(false));
     let overlay_weak = overlay.as_weak();
 
     std::thread_local! {
@@ -880,6 +884,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let overlay_weak = overlay_weak.clone();
         let destroy_recording_ui = destroy_recording_ui.clone();
         let last_save_dir = last_save_dir.clone();
+        let quit_after_save = quit_after_save.clone();
         move || {
             let Some(handle) = recorder_ctrl.begin_stop() else {
                 return;
@@ -904,6 +909,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let destroy_ui_ok = destroy_recording_ui.clone();
             let destroy_ui_err = destroy_recording_ui.clone();
             let last_save_dir = last_save_dir.clone();
+            let quit_after_save_ok = quit_after_save.clone();
+            let quit_after_save_err = quit_after_save.clone();
             let ask_save_dialog = daemon::get_ask_save_video_dialog();
             std::thread::spawn(move || {
                 run_guarded("stop_recording_and_save", || {
@@ -987,7 +994,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
 
-                                        if is_oneshot {
+                                        if is_oneshot || quit_after_save_ok.load(Ordering::SeqCst) {
                                             let _ = slint::quit_event_loop();
                                         }
                                     });
@@ -1033,7 +1040,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
 
-                                        if is_oneshot {
+                                        if is_oneshot || quit_after_save_ok.load(Ordering::SeqCst) {
                                             let _ = slint::quit_event_loop();
                                         }
                                     });
@@ -1046,7 +1053,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 destroy_ui_err();
                                 daemon::set_recording_active(false);
                                 show_error_dialog("LocalShot — Recording Failed", &e);
-                                if is_oneshot {
+                                if is_oneshot || quit_after_save_err.load(Ordering::SeqCst) {
                                     let _ = slint::quit_event_loop();
                                 }
                             });
@@ -1057,26 +1064,144 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let cancel_recording = {
+    let set_recording_paused_ui = {
+        let overlay_weak = overlay_weak.clone();
+        move |paused: bool| {
+            if let Some(ov) = overlay_weak.upgrade() {
+                if ov.get_overlay_mode() == OverlayMode::Recording {
+                    ov.set_rec_is_paused(paused);
+                }
+            }
+            ACTIVE_RECORDING_BAR.with(|cell| {
+                if let Some(bar) = cell.borrow().as_ref() {
+                    bar.set_is_paused(paused);
+                }
+            });
+            ACTIVE_RECORDING_BORDER.with(|cell| {
+                if let Some(border) = cell.borrow().as_ref() {
+                    border.set_is_paused(paused);
+                }
+            });
+        }
+    };
+
+    let discard_recording = {
         let recorder_ctrl = recorder_ctrl.clone();
         let destroy_recording_ui = destroy_recording_ui.clone();
-        move || {
+        move |quit_after: bool| {
             let _ = recorder_ctrl.cancel_starting();
             let handle = recorder_ctrl.begin_stop();
             destroy_recording_ui();
             daemon::set_recording_active(false);
             if let Some(handle) = handle {
                 std::thread::spawn(move || {
-                    run_guarded("cancel_recording", || {
+                    run_guarded("discard_recording", || {
                         handle.cancel();
                     });
-                    if is_oneshot {
+                    if is_oneshot || quit_after {
                         let _ = slint::invoke_from_event_loop(|| {
                             let _ = slint::quit_event_loop();
                         });
                     }
                 });
+            } else if is_oneshot || quit_after {
+                let _ = slint::quit_event_loop();
             }
+        }
+    };
+
+    let confirm_cancel_or_quit = {
+        let recorder_ctrl = recorder_ctrl.clone();
+        let stop_rec = stop_recording_and_save.clone();
+        let discard_rec = discard_recording.clone();
+        let set_paused_ui = set_recording_paused_ui.clone();
+        let quit_after_save = quit_after_save.clone();
+        let quit_prompt_open = quit_prompt_open.clone();
+        move |quit_after: bool| {
+            match recorder_ctrl.phase() {
+                recorder::RecordingPhase::Idle => {
+                    if quit_after {
+                        let _ = slint::quit_event_loop();
+                    }
+                    return;
+                }
+                recorder::RecordingPhase::Starting => {
+                    discard_rec(quit_after);
+                    return;
+                }
+                recorder::RecordingPhase::Finalizing | recorder::RecordingPhase::Saving => {
+                    if quit_after {
+                        quit_after_save.store(true, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                recorder::RecordingPhase::Recording | recorder::RecordingPhase::Paused => {}
+            }
+
+            if quit_prompt_open.swap(true, Ordering::SeqCst) {
+                return;
+            }
+
+            // Auto-pause recording while the confirmation dialog is open so the dialog
+            // itself is not captured into the video if the user chooses Save or Continue.
+            let was_paused = recorder_ctrl.is_paused();
+            if !was_paused {
+                recorder_ctrl.set_paused(true);
+                set_paused_ui(true);
+            }
+
+            let (title, description) = if quit_after {
+                (
+                    "LocalShot — Recording in Progress",
+                    "A screen recording is currently active.\n\n\
+                     Do you want to save the recording before quitting?\n\
+                     • Yes: Save recording and quit\n\
+                     • No: Discard recording and quit\n\
+                     • Cancel: Continue recording",
+                )
+            } else {
+                (
+                    "LocalShot — Cancel Recording?",
+                    "A screen recording is currently active.\n\n\
+                     Do you want to save this recording instead of deleting it?\n\
+                     • Yes: Save recording\n\
+                     • No: Delete (discard) recording\n\
+                     • Cancel: Continue recording",
+                )
+            };
+
+            let choice = MessageDialog::new()
+                .set_title(title)
+                .set_description(description)
+                .set_buttons(MessageButtons::YesNoCancel)
+                .set_level(MessageLevel::Warning)
+                .show();
+            quit_prompt_open.store(false, Ordering::SeqCst);
+
+            match choice {
+                rfd::MessageDialogResult::Yes => {
+                    if quit_after {
+                        quit_after_save.store(true, Ordering::SeqCst);
+                    }
+                    stop_rec();
+                }
+                rfd::MessageDialogResult::No => {
+                    discard_rec(quit_after);
+                }
+                _ => {
+                    if !was_paused && recorder_ctrl.is_active() {
+                        recorder_ctrl.set_paused(false);
+                        set_paused_ui(false);
+                    }
+                }
+            }
+        }
+    };
+
+    let cancel_recording = {
+        let confirm_cancel_or_quit = confirm_cancel_or_quit.clone();
+        move || {
+            confirm_cancel_or_quit(false);
         }
     };
 
@@ -1306,12 +1431,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     {
                                         let bw = bar_weak.clone();
-                                        bar.on_drag_started(move || {
+                                        let drag_anchor: std::rc::Rc<
+                                            std::cell::Cell<Option<(f32, f32)>>,
+                                        > = std::rc::Rc::new(std::cell::Cell::new(None));
+                                        bar.on_drag_event(move |kind, mx, my| {
                                             run_guarded("recording_bar_drag", || {
-                                                if let Some(b) = bw.upgrade() {
-                                                    let _ = b.window().with_winit_window(|w| {
-                                                        let _ = w.drag_window();
-                                                    });
+                                                let Some(b) = bw.upgrade() else {
+                                                    return;
+                                                };
+                                                #[cfg(target_os = "linux")]
+                                                let is_wayland =
+                                                    linux_desktop::is_wayland_session();
+                                                #[cfg(not(target_os = "linux"))]
+                                                let is_wayland = false;
+
+                                                if is_wayland {
+                                                    // Handled in `on_winit_window_event` BEFORE
+                                                    // Slint's WinitWindowAdapter sees Pressed, so
+                                                    // pointer grab can never get stuck on Wayland.
+                                                    return;
+                                                }
+
+                                                // On X11 & Windows: move directly via set_position()
+                                                // without OS pointer grab stealing, so Slint always
+                                                // receives PointerReleased and buttons stay 100% responsive.
+                                                match kind.as_str() {
+                                                    "down" => {
+                                                        drag_anchor.set(Some((mx, my)));
+                                                    }
+                                                    "move" => {
+                                                        if let Some((ax, ay)) = drag_anchor.get() {
+                                                            let scale =
+                                                                b.window().scale_factor().max(1.0);
+                                                            let dx =
+                                                                ((mx - ax) * scale).round() as i32;
+                                                            let dy =
+                                                                ((my - ay) * scale).round() as i32;
+                                                            if dx != 0 || dy != 0 {
+                                                                let cur = b.window().position();
+                                                                b.window().set_position(
+                                                                    PhysicalPosition::new(
+                                                                        cur.x + dx,
+                                                                        cur.y + dy,
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    "up" => {
+                                                        drag_anchor.set(None);
+                                                    }
+                                                    _ => {}
                                                 }
                                             });
                                         });
@@ -1362,6 +1532,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         );
                                         w.focus_window();
                                     });
+                                    #[cfg(target_os = "linux")]
+                                    if linux_desktop::is_wayland_session() {
+                                        let last_x_logical =
+                                            std::rc::Rc::new(std::cell::Cell::new(0.0_f64));
+                                        bar.window().on_winit_window_event(
+                                            move |slint_win, event| {
+                                                use slint::winit_030::winit::event::{
+                                                    ElementState, MouseButton, WindowEvent,
+                                                };
+                                                match event {
+                                                    WindowEvent::CursorMoved {
+                                                        position, ..
+                                                    } => {
+                                                        let sf = f64::from(
+                                                            slint_win.scale_factor().max(1.0),
+                                                        );
+                                                        last_x_logical.set(position.x / sf);
+                                                        slint::winit_030::EventResult::Propagate
+                                                    }
+                                                    WindowEvent::MouseInput {
+                                                        state: ElementState::Pressed,
+                                                        button: MouseButton::Left,
+                                                        ..
+                                                    } if last_x_logical.get() < 170.0 => {
+                                                        // Intercept drag BEFORE Slint sees Pressed
+                                                        // so WinitWindowAdapter::pressed and Slint's
+                                                        // TouchArea grabber are NEVER set -> zero
+                                                        // stuck `grab` cursor and Stop/Pause always work.
+                                                        let _ =
+                                                            slint_win.with_winit_window(|w| {
+                                                                let _ = w.drag_window();
+                                                            });
+                                                        slint::winit_030::EventResult::PreventDefault
+                                                    }
+                                                    _ => slint::winit_030::EventResult::Propagate,
+                                                }
+                                            },
+                                        );
+                                    }
                                     #[cfg(target_os = "windows")]
                                     let _ =
                                         windows_platform::setup_recording_bar_window(bar.window());
@@ -1474,6 +1683,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 overlay.set_has_selection(false);
                 overlay.set_show_toolbars(false);
                 overlay.set_show_color_picker(false);
+                overlay.set_show_thickness_picker(false);
                 overlay.set_text_editing(false);
                 overlay.set_text_edit_value("".into());
                 overlay.set_loupe_visible(false);
@@ -1620,11 +1830,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         {
-            let recorder_ctrl = recorder_ctrl.clone();
+            let confirm_quit = confirm_cancel_or_quit.clone();
             daemon::set_quit_callback(move || {
-                recorder_ctrl.cancel();
-                let _ = slint::invoke_from_event_loop(|| {
-                    let _ = slint::quit_event_loop();
+                let confirm_quit = confirm_quit.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    run_guarded("daemon_quit", || {
+                        confirm_quit(true);
+                    });
                 });
             });
         }
@@ -1951,6 +2163,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(state) = guard.as_mut() {
                     state.set_tool(tool);
                     if let Some(overlay) = overlay_weak.upgrade() {
+                        if !AppState::tool_supports_thickness(tool) {
+                            overlay.set_show_thickness_picker(false);
+                        }
                         sync_tool_and_history_ui(&overlay, state);
                     }
                 }
@@ -1985,6 +2200,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut guard = state_lock.lock();
                 if let Some(state) = guard.as_mut() {
                     state.adjust_active_thickness(delta);
+                    if let Some(overlay) = overlay_weak.upgrade() {
+                        sync_tool_and_history_ui(&overlay, state);
+                    }
+                }
+            });
+        });
+    }
+
+    // Direct thickness set (slider and quick preset pills)
+    {
+        let state_lock = state_lock.clone();
+        let overlay_weak = overlay_weak.clone();
+        overlay.on_thickness_set(move |value| {
+            run_guarded("on_thickness_set", || {
+                let mut guard = state_lock.lock();
+                if let Some(state) = guard.as_mut() {
+                    state.set_active_thickness(value);
                     if let Some(overlay) = overlay_weak.upgrade() {
                         sync_tool_and_history_ui(&overlay, state);
                     }
@@ -2109,6 +2341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     commit_pending_text();
                 }
                 overlay.set_show_color_picker(false);
+                overlay.set_show_thickness_picker(false);
             }
             let scale = overlay.window().scale_factor();
             let (phys_x, phys_y) = coord::logical_to_physical_point(lx, ly, scale);
@@ -2427,6 +2660,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             if overlay.get_overlay_mode() == OverlayMode::Recording {
+                return;
+            }
+            if overlay.get_show_thickness_picker() || overlay.get_show_color_picker() {
+                overlay.set_show_thickness_picker(false);
+                overlay.set_show_color_picker(false);
                 return;
             }
             if overlay.get_text_editing() {

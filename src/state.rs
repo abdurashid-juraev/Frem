@@ -190,6 +190,11 @@ impl AppState {
     }
 
     #[inline]
+    pub fn tool_supports_thickness(tool: Tool) -> bool {
+        !matches!(tool, Tool::Select | Tool::Redact)
+    }
+
+    #[inline]
     pub fn thickness_for(&self, tool: Tool) -> i32 {
         self.tool_thickness[tool_index(tool)]
     }
@@ -200,6 +205,9 @@ impl AppState {
     }
 
     pub fn adjust_active_thickness(&mut self, delta: i32) -> i32 {
+        if !Self::tool_supports_thickness(self.tool) {
+            return self.active_thickness();
+        }
         let idx = tool_index(self.tool);
         let (min_t, max_t, step) = if self.tool == Tool::Text {
             (config::TEXT_MIN_SIZE, config::TEXT_MAX_SIZE, 2)
@@ -207,6 +215,21 @@ impl AppState {
             (config::MIN_THICKNESS, config::MAX_THICKNESS, 1)
         };
         let next = (self.tool_thickness[idx] + delta * step).clamp(min_t, max_t);
+        self.tool_thickness[idx] = next;
+        next
+    }
+
+    pub fn set_active_thickness(&mut self, value: i32) -> i32 {
+        if !Self::tool_supports_thickness(self.tool) {
+            return self.active_thickness();
+        }
+        let idx = tool_index(self.tool);
+        let (min_t, max_t) = if self.tool == Tool::Text {
+            (config::TEXT_MIN_SIZE, config::TEXT_MAX_SIZE)
+        } else {
+            (config::MIN_THICKNESS, config::MAX_THICKNESS)
+        };
+        let next = value.clamp(min_t, max_t);
         self.tool_thickness[idx] = next;
         next
     }
@@ -774,6 +797,22 @@ mod tests {
         // Pen still remembers MAX_THICKNESS
         state.set_tool(Tool::Pen);
         assert_eq!(state.active_thickness(), config::MAX_THICKNESS);
+
+        // Direct set clamps to active tool bounds
+        assert_eq!(state.set_active_thickness(8), 8);
+        assert_eq!(state.set_active_thickness(999), config::MAX_THICKNESS);
+        state.set_tool(Tool::Text);
+        assert_eq!(state.set_active_thickness(24), 24);
+        assert_eq!(state.set_active_thickness(2), config::TEXT_MIN_SIZE);
+
+        // Select and Redact ignore thickness changes
+        state.set_tool(Tool::Select);
+        assert_eq!(state.adjust_active_thickness(5), 0);
+        assert_eq!(state.set_active_thickness(10), 0);
+        state.set_tool(Tool::Redact);
+        let redact_t = state.active_thickness();
+        assert_eq!(state.adjust_active_thickness(5), redact_t);
+        assert_eq!(state.set_active_thickness(10), redact_t);
 
         // Custom color
         state.set_custom_color([12, 34, 56, 255]);
