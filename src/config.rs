@@ -433,6 +433,7 @@ pub struct UserConfig {
     pub hotkey_conflict_warned: bool,
     pub recording_fps: u32,
     pub ask_save_video_dialog: bool,
+    pub dim_outside_while_recording: bool,
     pub wayland_restore_token: Option<String>,
 }
 
@@ -443,6 +444,7 @@ impl Default for UserConfig {
             hotkey_conflict_warned: false,
             recording_fps: 30,
             ask_save_video_dialog: false,
+            dim_outside_while_recording: true,
             wayland_restore_token: None,
         }
     }
@@ -473,6 +475,12 @@ pub fn parse_user_config(raw: &str) -> UserConfig {
         if let Some(v) = val.get("ask_save_video_dialog").and_then(|v| v.as_bool()) {
             cfg.ask_save_video_dialog = v;
         }
+        if let Some(v) = val
+            .get("dim_outside_while_recording")
+            .and_then(|v| v.as_bool())
+        {
+            cfg.dim_outside_while_recording = v;
+        }
         if let Some(tok) = val
             .get("wayland_restore_token")
             .and_then(|v| v.as_str())
@@ -492,6 +500,7 @@ pub fn serialize_user_config(cfg: &UserConfig) -> String {
         "hotkey_conflict_warned": cfg.hotkey_conflict_warned,
         "recording_fps": cfg.recording_fps,
         "ask_save_video_dialog": cfg.ask_save_video_dialog,
+        "dim_outside_while_recording": cfg.dim_outside_while_recording,
         "wayland_restore_token": cfg.wayland_restore_token,
     }))
     .unwrap_or_else(|_| "{}".to_string())
@@ -632,6 +641,7 @@ mod tests {
         let def = UserConfig::default();
         assert!(def.auto_update_check);
         assert!(!def.hotkey_conflict_warned);
+        assert!(def.dim_outside_while_recording);
 
         let parsed_invalid = parse_user_config("not json");
         assert_eq!(parsed_invalid, def);
@@ -641,6 +651,7 @@ mod tests {
             hotkey_conflict_warned: true,
             recording_fps: 60,
             ask_save_video_dialog: true,
+            dim_outside_while_recording: false,
             wayland_restore_token: Some("tok-123".to_string()),
         };
         let raw = serialize_user_config(&custom);

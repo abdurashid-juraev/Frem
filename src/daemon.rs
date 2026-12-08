@@ -38,6 +38,7 @@ static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDING_FPS: AtomicU32 = AtomicU32::new(30);
 static ASK_SAVE_VIDEO_DIALOG: AtomicBool = AtomicBool::new(false);
+static DIM_OUTSIDE_WHILE_RECORDING: AtomicBool = AtomicBool::new(true);
 static LAST_TRIGGER: Mutex<Option<Instant>> = Mutex::new(None);
 
 pub fn is_overlay_active() -> bool {
@@ -70,6 +71,14 @@ pub fn get_ask_save_video_dialog() -> bool {
 
 pub fn set_ask_save_video_dialog(ask: bool) {
     ASK_SAVE_VIDEO_DIALOG.store(ask, Ordering::SeqCst);
+}
+
+pub fn get_dim_outside_while_recording() -> bool {
+    DIM_OUTSIDE_WHILE_RECORDING.load(Ordering::SeqCst)
+}
+
+pub fn set_dim_outside_while_recording(enabled: bool) {
+    DIM_OUTSIDE_WHILE_RECORDING.store(enabled, Ordering::SeqCst);
 }
 
 fn should_accept_trigger_at(last: &mut Option<Instant>, now: Instant, window: Duration) -> bool {
@@ -679,6 +688,7 @@ mod windows_impl {
         fps_30: CheckMenuItem,
         fps_60: CheckMenuItem,
         ask_save_video: CheckMenuItem,
+        dim_outside: CheckMenuItem,
         autostart: CheckMenuItem,
     }
 
@@ -794,6 +804,7 @@ mod windows_impl {
         let initial_fps = crate::recorder::RecordingFps::from_u32(user_cfg.recording_fps);
         set_recording_fps(initial_fps);
         set_ask_save_video_dialog(user_cfg.ask_save_video_dialog);
+        set_dim_outside_while_recording(user_cfg.dim_outside_while_recording);
 
         // Register Global Hotkeys (PrintScreen, Ctrl+Alt+S, Ctrl+Alt+R, Ctrl+Alt+P)
         let mut prtscn_ok = false;
@@ -886,6 +897,12 @@ mod windows_impl {
             user_cfg.ask_save_video_dialog,
             None,
         );
+        let dim_outside_i = CheckMenuItem::new(
+            "Dim Outside While Recording",
+            true,
+            user_cfg.dim_outside_while_recording,
+            None,
+        );
         let autostart_i = CheckMenuItem::new("Start with Windows", true, autostart_initial, None);
         let auto_update_i = CheckMenuItem::new(
             "Auto-check for Updates",
@@ -906,6 +923,7 @@ mod windows_impl {
             &rec_area_i,
             &rec_full_i,
             &fps_submenu,
+            &dim_outside_i,
             &ask_save_video_i,
             &PredefinedMenuItem::separator(),
             &autostart_i,
@@ -927,6 +945,7 @@ mod windows_impl {
         let fps_30_id = fps_30_i.id().clone();
         let fps_60_id = fps_60_i.id().clone();
         let ask_save_video_id = ask_save_video_i.id().clone();
+        let dim_outside_id = dim_outside_i.id().clone();
         let autostart_id = autostart_i.id().clone();
         let auto_update_id = auto_update_i.id().clone();
         let update_id = update_i.id().clone();
@@ -941,6 +960,7 @@ mod windows_impl {
                 fps_30: fps_30_i,
                 fps_60: fps_60_i,
                 ask_save_video: ask_save_video_i,
+                dim_outside: dim_outside_i,
                 autostart: autostart_i,
             });
         });
@@ -994,6 +1014,19 @@ mod windows_impl {
                     });
                     let mut cfg = crate::config::load_user_config();
                     cfg.ask_save_video_dialog = want_ask;
+                    let _ = crate::config::save_user_config(&cfg);
+                } else if event.id == dim_outside_id {
+                    let want_dim = !get_dim_outside_while_recording();
+                    set_dim_outside_while_recording(want_dim);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        TRAY_CHECK_ITEMS.with(|cell| {
+                            if let Some(items) = cell.borrow().as_ref() {
+                                items.dim_outside.set_checked(want_dim);
+                            }
+                        });
+                    });
+                    let mut cfg = crate::config::load_user_config();
+                    cfg.dim_outside_while_recording = want_dim;
                     let _ = crate::config::save_user_config(&cfg);
                 } else if event.id == autostart_id {
                     let prev = autostart_state.load(Ordering::SeqCst);
@@ -1067,7 +1100,7 @@ mod linux_impl {
         hotkey::{Code, HotKey, Modifiers},
         GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
     };
-    use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use std::sync::mpsc;
     use tray_icon::TrayIconBuilder;
 
@@ -1085,6 +1118,7 @@ mod linux_impl {
         RecordStop,
         RecordCancel,
         SetFps(crate::recorder::RecordingFps),
+        ToggleDimOutside,
         WaylandHelp,
         CheckUpdates,
         Quit,
@@ -1126,6 +1160,13 @@ mod linux_impl {
                         TrayAction::SetFps(fps) => {
                             persist_recording_fps(fps);
                         }
+                        TrayAction::ToggleDimOutside => {
+                            let want_dim = !get_dim_outside_while_recording();
+                            set_dim_outside_while_recording(want_dim);
+                            let mut cfg = crate::config::load_user_config();
+                            cfg.dim_outside_while_recording = want_dim;
+                            let _ = crate::config::save_user_config(&cfg);
+                        }
                         TrayAction::WaylandHelp => {
                             std::thread::spawn(linux_desktop::show_wayland_help_dialog);
                         }
@@ -1166,6 +1207,12 @@ mod linux_impl {
                 let fps_30_i = MenuItem::new("30 FPS (Default)", true, None);
                 let fps_60_i = MenuItem::new("60 FPS", true, None);
                 let _ = fps_submenu.append_items(&[&fps_15_i, &fps_30_i, &fps_60_i]);
+                let dim_outside_i = CheckMenuItem::new(
+                    "Dim Outside While Recording",
+                    true,
+                    get_dim_outside_while_recording(),
+                    None,
+                );
 
                 let wayland_help_i = if is_wayland {
                     Some(MenuItem::new("Wayland Shortcuts Help...", true, None))
@@ -1189,6 +1236,7 @@ mod linux_impl {
                 let _ = tray_menu.append(&rec_area_i);
                 let _ = tray_menu.append(&rec_full_i);
                 let _ = tray_menu.append(&fps_submenu);
+                let _ = tray_menu.append(&dim_outside_i);
                 if let Some(ref item) = wayland_help_i {
                     let _ = tray_menu.append(&PredefinedMenuItem::separator());
                     let _ = tray_menu.append(item);
@@ -1210,6 +1258,7 @@ mod linux_impl {
                 let fps_15_id = fps_15_i.id().clone();
                 let fps_30_id = fps_30_i.id().clone();
                 let fps_60_id = fps_60_i.id().clone();
+                let dim_outside_id = dim_outside_i.id().clone();
                 let wayland_help_id = wayland_help_i.as_ref().map(|i| i.id().clone());
                 let update_id = update_i.as_ref().map(|i| i.id().clone());
                 let quit_id = quit_i.id().clone();
@@ -1239,6 +1288,8 @@ mod linux_impl {
                         } else if event.id == fps_60_id {
                             let _ =
                                 tx.send(TrayAction::SetFps(crate::recorder::RecordingFps::Fps60));
+                        } else if event.id == dim_outside_id {
+                            let _ = tx.send(TrayAction::ToggleDimOutside);
                         } else if wayland_help_id.as_ref() == Some(&event.id) {
                             let _ = tx.send(TrayAction::WaylandHelp);
                         } else if update_id.as_ref() == Some(&event.id) {
@@ -1276,6 +1327,7 @@ mod linux_impl {
             user_cfg.recording_fps,
         ));
         set_ask_save_video_dialog(user_cfg.ask_save_video_dialog);
+        set_dim_outside_while_recording(user_cfg.dim_outside_while_recording);
 
         let session = linux_desktop::detect_session();
         let hotkey_manager = if session == LinuxSession::X11 {

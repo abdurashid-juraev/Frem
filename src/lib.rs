@@ -10,6 +10,7 @@ pub mod interaction;
 pub mod linux_desktop;
 pub mod mp4_muxer;
 pub mod recorder;
+pub mod recording_curtain;
 pub mod state;
 pub mod updater;
 #[cfg(target_os = "linux")]

@@ -43,6 +43,171 @@ pub fn compute_cutout_curtain_rects(
     rects
 }
 
+/// Computes up to 4 non-overlapping outer border rectangles of thickness `border_px`
+/// positioned **strictly outside** `(hole_x, hole_y, hole_w, hole_h)` and clamped to
+/// `(0, 0, screen_w, screen_h)`.
+///
+/// Guarantees:
+/// - Zero overlap with `[hole_x, hole_x + hole_w) × [hole_y, hole_y + hole_h)` so the
+///   border can NEVER bleed into the recorded video frame.
+/// - Every returned rectangle is strictly contained within `(0, 0, screen_w, screen_h)` and
+///   within the union of [`compute_cutout_curtain_rects`].
+pub fn compute_outer_border_rects(
+    screen_w: u32,
+    screen_h: u32,
+    hole_x: i32,
+    hole_y: i32,
+    hole_w: u32,
+    hole_h: u32,
+    border_px: u32,
+) -> Vec<(i32, i32, u32, u32)> {
+    let sw = screen_w as i32;
+    let sh = screen_h as i32;
+    let b = border_px as i32;
+    if sw <= 0 || sh <= 0 || b <= 0 || hole_w == 0 || hole_h == 0 {
+        return Vec::new();
+    }
+
+    let hx0 = hole_x.clamp(0, sw);
+    let hy0 = hole_y.clamp(0, sh);
+    let hx1 = hole_x.saturating_add(hole_w as i32).clamp(0, sw);
+    let hy1 = hole_y.saturating_add(hole_h as i32).clamp(0, sh);
+    if hx1 <= hx0 || hy1 <= hy0 {
+        return Vec::new();
+    }
+
+    let ox0 = hx0.saturating_sub(b).clamp(0, sw);
+    let oy0 = hy0.saturating_sub(b).clamp(0, sh);
+    let ox1 = hx1.saturating_add(b).clamp(0, sw);
+    let oy1 = hy1.saturating_add(b).clamp(0, sh);
+
+    let mut rects = Vec::with_capacity(4);
+    // Top border strip (spans outer left..outer right, strictly above hy0)
+    if oy0 < hy0 && ox1 > ox0 {
+        rects.push((ox0, oy0, (ox1 - ox0) as u32, (hy0 - oy0) as u32));
+    }
+    // Bottom border strip (spans outer left..outer right, strictly below hy1)
+    if hy1 < oy1 && ox1 > ox0 {
+        rects.push((ox0, hy1, (ox1 - ox0) as u32, (oy1 - hy1) as u32));
+    }
+    // Left border strip (spans hy0..hy1, strictly left of hx0)
+    if ox0 < hx0 && hy1 > hy0 {
+        rects.push((ox0, hy0, (hx0 - ox0) as u32, (hy1 - hy0) as u32));
+    }
+    // Right border strip (spans hy0..hy1, strictly right of hx1)
+    if hx1 < ox1 && hy1 > hy0 {
+        rects.push((hx1, hy0, (ox1 - hx1) as u32, (hy1 - hy0) as u32));
+    }
+    rects
+}
+
+/// Maps a hole rectangle `(hole_x, hole_y, hole_w, hole_h)` from a source monitor pixel
+/// coordinate space `(src_w, src_h)` to a target overlay surface coordinate space
+/// `(dst_w, dst_h)` (e.g., logical Wayland output or scaled XWayland root).
+///
+/// Rounds **outward** (`floor` on top-left, `ceil` on bottom-right) so fractional DPI
+/// scaling NEVER shrinks the cutout hole into the recorded region.
+#[allow(clippy::too_many_arguments)]
+pub fn scale_hole_to_surface_bounds(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    hole_x: i32,
+    hole_y: i32,
+    hole_w: u32,
+    hole_h: u32,
+) -> (i32, i32, u32, u32) {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (0, 0, 0, 0);
+    }
+    if src_w == dst_w && src_h == dst_h {
+        let dw = dst_w as i32;
+        let dh = dst_h as i32;
+        let x0 = hole_x.clamp(0, dw);
+        let y0 = hole_y.clamp(0, dh);
+        let x1 = hole_x.saturating_add(hole_w as i32).clamp(x0, dw);
+        let y1 = hole_y.saturating_add(hole_h as i32).clamp(y0, dh);
+        return (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32);
+    }
+
+    let sx = f64::from(dst_w) / f64::from(src_w);
+    let sy = f64::from(dst_h) / f64::from(src_h);
+    let dw = dst_w as i32;
+    let dh = dst_h as i32;
+
+    let x0 = ((f64::from(hole_x) * sx).floor() as i32).clamp(0, dw);
+    let y0 = ((f64::from(hole_y) * sy).floor() as i32).clamp(0, dh);
+    let x1 = ((f64::from(hole_x.saturating_add(hole_w as i32)) * sx).ceil() as i32).clamp(x0, dw);
+    let y1 = ((f64::from(hole_y.saturating_add(hole_h as i32)) * sy).ceil() as i32).clamp(y0, dh);
+    (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
+}
+
+/// Computes the optimal screen position `(bar_x, bar_y)` for a floating recording control bar
+/// of size `(bar_w, bar_h)` relative to a monitor `(screen_x, screen_y, screen_w, screen_h)`
+/// and a recording hole `(hole_x, hole_y, hole_w, hole_h)` (in global coordinates).
+///
+/// Priority:
+/// 1. Below the hole (centered horizontally, strictly outside the hole)
+/// 2. Above the hole (centered horizontally, strictly outside the hole)
+/// 3. Right of the hole (vertically aligned, strictly outside the hole)
+/// 4. Left of the hole (vertically aligned, strictly outside the hole)
+/// 5. Fallback for near-fullscreen selections: top-right corner inside the monitor.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_recording_bar_position(
+    screen_x: i32,
+    screen_y: i32,
+    screen_w: u32,
+    screen_h: u32,
+    hole_x: i32,
+    hole_y: i32,
+    hole_w: u32,
+    hole_h: u32,
+    bar_w: u32,
+    bar_h: u32,
+    margin: i32,
+) -> (i32, i32) {
+    let sx0 = screen_x;
+    let sy0 = screen_y;
+    let sx1 = screen_x.saturating_add(screen_w as i32);
+    let sy1 = screen_y.saturating_add(screen_h as i32);
+    let bw = bar_w as i32;
+    let bh = bar_h as i32;
+    let m = margin.max(4);
+
+    let max_x = (sx1 - bw - m).max(sx0);
+    let max_y = (sy1 - bh - m).max(sy0);
+    let min_x = (sx0 + m).min(max_x);
+    let min_y = (sy0 + m).min(max_y);
+
+    let hx0 = hole_x;
+    let hy0 = hole_y;
+    let hx1 = hole_x.saturating_add(hole_w as i32);
+    let hy1 = hole_y.saturating_add(hole_h as i32);
+
+    let centered_x = (hx0 + ((hole_w as i32) - bw) / 2).clamp(min_x, max_x);
+    let centered_y = (hy0 + ((hole_h as i32) - bh) / 2).clamp(min_y, max_y);
+
+    // 1. Below hole
+    if hy1 + m + bh <= sy1 {
+        return (centered_x, hy1 + m);
+    }
+    // 2. Above hole
+    if hy0 - m - bh >= sy0 {
+        return (centered_x, hy0 - m - bh);
+    }
+    // 3. Right of hole
+    if hx1 + m + bw <= sx1 {
+        return (hx1 + m, centered_y);
+    }
+    // 4. Left of hole
+    if hx0 - m - bw >= sx0 {
+        return (hx0 - m - bw, centered_y);
+    }
+    // 5. Fallback: top-right corner of the monitor
+    (max_x, min_y)
+}
+
 /// Computes DPI-scaled physical pixel hit-test tolerance from a logical pixel radius.
 #[inline]
 pub fn dpi_scaled_tolerance(logical_px: f32, scale: f32) -> i32 {
@@ -239,5 +404,84 @@ mod tests {
         assert_eq!(dpi_scaled_tolerance(8.0, 1.5), 12);
         assert_eq!(dpi_scaled_tolerance(8.0, 2.0), 16);
         assert_eq!(dpi_scaled_tolerance(8.0, 0.0), 8);
+    }
+
+    #[test]
+    fn test_compute_outer_border_rects_never_overlap_hole() {
+        let hole = (200, 100, 800, 600);
+        let borders = compute_outer_border_rects(1920, 1080, hole.0, hole.1, hole.2, hole.3, 2);
+        assert_eq!(borders.len(), 4);
+        // Top: (198, 98, 804, 2), Bottom: (198, 700, 804, 2), Left: (198, 100, 2, 600), Right: (1000, 100, 2, 600)
+        assert_eq!(borders[0], (198, 98, 804, 2));
+        assert_eq!(borders[1], (198, 700, 804, 2));
+        assert_eq!(borders[2], (198, 100, 2, 600));
+        assert_eq!(borders[3], (1000, 100, 2, 600));
+
+        // Verify zero overlap with recording hole
+        for &(bx, by, bw, bh) in &borders {
+            let overlaps = bx < hole.0 + hole.2 as i32
+                && bx + bw as i32 > hole.0
+                && by < hole.1 + hole.3 as i32
+                && by + bh as i32 > hole.1;
+            assert!(!overlaps, "Border rect {:?} overlapped hole {:?}", (bx, by, bw, bh), hole);
+        }
+
+        // Hole touching top-left edge (0, 0): top & left strips omitted, never pushed inside
+        let edge_borders = compute_outer_border_rects(1920, 1080, 0, 0, 500, 400, 2);
+        assert_eq!(edge_borders.len(), 2);
+        assert_eq!(edge_borders[0], (0, 400, 502, 2));
+        assert_eq!(edge_borders[1], (500, 0, 2, 400));
+
+        // Full-screen hole -> no outer border strips
+        assert!(compute_outer_border_rects(1920, 1080, 0, 0, 1920, 1080, 2).is_empty());
+    }
+
+    #[test]
+    fn test_scale_hole_to_surface_bounds_rounds_outward() {
+        // Exact 2x downscale
+        assert_eq!(
+            scale_hole_to_surface_bounds(3840, 2160, 1920, 1080, 200, 100, 800, 600),
+            (100, 50, 400, 300)
+        );
+        // Fractional 1.5x (odd coordinates): top-left floors, bottom-right ceils so hole never shrinks
+        let (x, y, w, h) = scale_hole_to_surface_bounds(2880, 1620, 1920, 1080, 101, 101, 301, 201);
+        assert!(f64::from(x) <= 101.0 * (1920.0 / 2880.0));
+        assert!(f64::from(y) <= 101.0 * (1080.0 / 1620.0));
+        assert!(f64::from(x + w as i32) >= (101.0 + 301.0) * (1920.0 / 2880.0));
+        assert!(f64::from(y + h as i32) >= (101.0 + 201.0) * (1080.0 / 1620.0));
+    }
+
+    #[test]
+    fn test_compute_recording_bar_position_priorities() {
+        // 1. Fits below hole
+        assert_eq!(
+            compute_recording_bar_position(0, 0, 1920, 1080, 400, 200, 600, 400, 316, 46, 12),
+            (542, 612)
+        );
+        // 2. Touching bottom -> goes above hole
+        assert_eq!(
+            compute_recording_bar_position(0, 0, 1920, 1080, 400, 680, 600, 400, 316, 46, 12),
+            (542, 622)
+        );
+        // 3. Full height on left side -> goes right of hole
+        assert_eq!(
+            compute_recording_bar_position(0, 0, 1920, 1080, 50, 10, 800, 1060, 316, 46, 12),
+            (862, 517)
+        );
+        // 4. Full height on right side -> goes left of hole
+        assert_eq!(
+            compute_recording_bar_position(0, 0, 1920, 1080, 1000, 10, 900, 1060, 316, 46, 12),
+            (672, 517)
+        );
+        // 5. Near-fullscreen -> top-right corner fallback
+        assert_eq!(
+            compute_recording_bar_position(0, 0, 1920, 1080, 10, 10, 1900, 1060, 316, 46, 12),
+            (1592, 12)
+        );
+        // Negative monitor coordinates (left secondary monitor)
+        assert_eq!(
+            compute_recording_bar_position(-1920, 0, 1920, 1080, -1520, 200, 600, 400, 316, 46, 12),
+            (-1378, 612)
+        );
     }
 }

@@ -30,7 +30,12 @@ mod win_impl {
     use std::ffi::c_void;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, LocalFree, BOOL, HANDLE, HWND, INVALID_HANDLE_VALUE,
+        CloseHandle, LocalFree, BOOL, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT,
+        WPARAM,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
+        PAINTSTRUCT,
     };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -49,12 +54,17 @@ mod win_impl {
         NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, GetWindowLongPtrW,
-        GetWindowThreadProcessId, RegisterClassW, SetForegroundWindow, SetWindowDisplayAffinity,
-        SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_MESSAGE, HWND_TOPMOST, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL,
-        WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, LoadCursorW,
+        PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, TranslateMessage, GWL_EXSTYLE, GWLP_USERDATA, HWND_MESSAGE, HWND_TOPMOST,
+        IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
+        WM_APP, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+        WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR,
+        WM_XBUTTONDOWN, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
@@ -376,6 +386,421 @@ mod win_impl {
                 unsafe {
                     CloseHandle(self.handle);
                 }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Native Win32 4-Strip Recording Curtain + 4-Strip Outer Border
+    // =========================================================================
+
+    const WM_CURTAIN_SET_STATE: u32 = WM_APP + 1;
+    const WM_CURTAIN_SYNC_ZORDER: u32 = WM_APP + 2;
+    const WM_CURTAIN_SHUTDOWN: u32 = WM_APP + 3;
+
+    const CURTAIN_STATE_RECORDING: u8 = 0;
+    const CURTAIN_STATE_PAUSED: u8 = 1;
+    const CURTAIN_STATE_FINALIZING: u8 = 2;
+
+    const COLORREF_BLACK: u32 = 0x0000_0000;
+    const COLORREF_BORDER_RECORDING: u32 = 0x0044_44EF; // #ef4444
+    const COLORREF_BORDER_PAUSED: u32 = 0x000B_9EF5; // #f59e0b
+    const COLORREF_BORDER_FINALIZING: u32 = 0x008B_7464; // #64748b
+
+    struct WinCurtainThreadState {
+        curtain_hwnds: Vec<HWND>,
+        border_hwnds: Vec<HWND>,
+        bar_hwnd: Option<HWND>,
+    }
+
+    fn state_visuals(state: u8) -> (u8, bool, u32) {
+        match state {
+            CURTAIN_STATE_PAUSED => (0x40, true, COLORREF_BORDER_PAUSED),
+            CURTAIN_STATE_FINALIZING => (0x55, true, COLORREF_BORDER_FINALIZING),
+            _ => (0x99, false, COLORREF_BORDER_RECORDING),
+        }
+    }
+
+    unsafe extern "system" fn curtain_strip_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_SETCURSOR => {
+                let cursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
+                if !cursor.is_null() {
+                    SetCursor(cursor);
+                }
+                1
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDBLCLK | WM_XBUTTONDOWN => 0,
+            WM_ERASEBKGND => {
+                let hdc = wparam as windows_sys::Win32::Graphics::Gdi::HDC;
+                let mut rc: RECT = std::mem::zeroed();
+                if GetClientRect(hwnd, &mut rc) != 0 {
+                    let color = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32;
+                    let brush = CreateSolidBrush(color);
+                    if !brush.is_null() {
+                        FillRect(hdc, &rc, brush);
+                        DeleteObject(brush as _);
+                    }
+                }
+                1
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                if !hdc.is_null() {
+                    let color = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32;
+                    let brush = CreateSolidBrush(color);
+                    if !brush.is_null() {
+                        FillRect(hdc, &ps.rcPaint, brush);
+                        DeleteObject(brush as _);
+                    }
+                    EndPaint(hwnd, &ps);
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    unsafe extern "system" fn curtain_ctrl_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WinCurtainThreadState;
+        match msg {
+            WM_CURTAIN_SET_STATE => {
+                if !state_ptr.is_null() {
+                    let st = &mut *state_ptr;
+                    let (alpha, click_through, border_color) = state_visuals(wparam as u8);
+                    let insert_after = st.bar_hwnd.unwrap_or(HWND_TOPMOST);
+
+                    for &ch in &st.curtain_hwnds {
+                        let ex = GetWindowLongPtrW(ch, GWL_EXSTYLE);
+                        let new_ex = if click_through {
+                            ex | (WS_EX_TRANSPARENT as isize)
+                        } else {
+                            ex & !(WS_EX_TRANSPARENT as isize)
+                        };
+                        if new_ex != ex {
+                            SetWindowLongPtrW(ch, GWL_EXSTYLE, new_ex);
+                        }
+                        let _ = SetLayeredWindowAttributes(ch, 0, alpha, LWA_ALPHA);
+                        SetWindowPos(
+                            ch,
+                            insert_after,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+
+                    for &bh in &st.border_hwnds {
+                        SetWindowLongPtrW(bh, GWLP_USERDATA, border_color as isize);
+                        let _ = InvalidateRect(bh, std::ptr::null(), 1);
+                        SetWindowPos(
+                            bh,
+                            insert_after,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                0
+            }
+            WM_CURTAIN_SYNC_ZORDER => {
+                if !state_ptr.is_null() && wparam != 0 {
+                    let st = &mut *state_ptr;
+                    let bar_hwnd = wparam as HWND;
+                    st.bar_hwnd = Some(bar_hwnd);
+                    SetWindowPos(
+                        bar_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                    for &bh in &st.border_hwnds {
+                        SetWindowPos(
+                            bh,
+                            bar_hwnd,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    for &ch in &st.curtain_hwnds {
+                        SetWindowPos(
+                            ch,
+                            bar_hwnd,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                0
+            }
+            WM_CURTAIN_SHUTDOWN => {
+                if !state_ptr.is_null() {
+                    let st = &mut *state_ptr;
+                    for ch in st.curtain_hwnds.drain(..) {
+                        let _ = DestroyWindow(ch);
+                    }
+                    for bh in st.border_hwnds.drain(..) {
+                        let _ = DestroyWindow(bh);
+                    }
+                }
+                let _ = DestroyWindow(hwnd);
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    /// RAII handle for the native Win32 4-strip dimmed recording curtain + 4-strip outer border.
+    /// Runs on a dedicated lightweight Win32 message-loop thread with 0 MB bitmap RAM and 0 GPU
+    /// context; Windows automatically destroys all HWNDs if the process exits or crashes.
+    pub struct WinRecordingCurtain {
+        ctrl_hwnd: usize,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl WinRecordingCurtain {
+        pub fn spawn(
+            monitor_x: i32,
+            monitor_y: i32,
+            curtain_rects: Vec<(i32, i32, u32, u32)>,
+            border_rects: Vec<(i32, i32, u32, u32)>,
+            dim_outside: bool,
+        ) -> Option<Self> {
+            if (!dim_outside || curtain_rects.is_empty()) && border_rects.is_empty() {
+                return None;
+            }
+
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Option<usize>>(1);
+            let thread = std::thread::Builder::new()
+                .name("localshot-win-curtain".into())
+                .spawn(move || {
+                    let strip_class = encode_wide_null("LocalShotRecordingCurtainStrip");
+                    let ctrl_class = encode_wide_null("LocalShotRecordingCurtainCtrl");
+
+                    unsafe {
+                        let strip_wc = WNDCLASSW {
+                            style: 0,
+                            lpfnWndProc: Some(curtain_strip_wnd_proc),
+                            cbClsExtra: 0,
+                            cbWndExtra: 0,
+                            hInstance: std::ptr::null_mut(),
+                            hIcon: std::ptr::null_mut(),
+                            hCursor: std::ptr::null_mut(),
+                            hbrBackground: std::ptr::null_mut(),
+                            lpszMenuName: std::ptr::null(),
+                            lpszClassName: strip_class.as_ptr(),
+                        };
+                        let _ = RegisterClassW(&strip_wc);
+
+                        let ctrl_wc = WNDCLASSW {
+                            style: 0,
+                            lpfnWndProc: Some(curtain_ctrl_wnd_proc),
+                            cbClsExtra: 0,
+                            cbWndExtra: 0,
+                            hInstance: std::ptr::null_mut(),
+                            hIcon: std::ptr::null_mut(),
+                            hCursor: std::ptr::null_mut(),
+                            hbrBackground: std::ptr::null_mut(),
+                            lpszMenuName: std::ptr::null(),
+                            lpszClassName: ctrl_class.as_ptr(),
+                        };
+                        let _ = RegisterClassW(&ctrl_wc);
+
+                        let ctrl_hwnd = CreateWindowExW(
+                            0,
+                            ctrl_class.as_ptr(),
+                            ctrl_class.as_ptr(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            HWND_MESSAGE,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                        );
+                        if ctrl_hwnd.is_null() {
+                            let _ = tx.send(None);
+                            return;
+                        }
+
+                        let mut state = Box::new(WinCurtainThreadState {
+                            curtain_hwnds: Vec::with_capacity(4),
+                            border_hwnds: Vec::with_capacity(4),
+                            bar_hwnd: None,
+                        });
+
+                        if dim_outside {
+                            let ex_curtain = WS_EX_LAYERED
+                                | WS_EX_TOOLWINDOW
+                                | WS_EX_NOACTIVATE
+                                | WS_EX_TOPMOST;
+                            for (rx, ry, rw, rh) in curtain_rects {
+                                if rw == 0 || rh == 0 {
+                                    continue;
+                                }
+                                let h = CreateWindowExW(
+                                    ex_curtain,
+                                    strip_class.as_ptr(),
+                                    std::ptr::null(),
+                                    WS_POPUP,
+                                    monitor_x.saturating_add(rx),
+                                    monitor_y.saturating_add(ry),
+                                    rw as i32,
+                                    rh as i32,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null(),
+                                );
+                                if !h.is_null() {
+                                    SetWindowLongPtrW(h, GWLP_USERDATA, COLORREF_BLACK as isize);
+                                    let _ = SetLayeredWindowAttributes(h, 0, 0x99, LWA_ALPHA);
+                                    let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+                                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                                    state.curtain_hwnds.push(h);
+                                }
+                            }
+                        }
+
+                        let ex_border = WS_EX_LAYERED
+                            | WS_EX_TOOLWINDOW
+                            | WS_EX_NOACTIVATE
+                            | WS_EX_TOPMOST
+                            | WS_EX_TRANSPARENT;
+                        for (bx, by, bw, bh) in border_rects {
+                            if bw == 0 || bh == 0 {
+                                continue;
+                            }
+                            let h = CreateWindowExW(
+                                ex_border,
+                                strip_class.as_ptr(),
+                                std::ptr::null(),
+                                WS_POPUP,
+                                monitor_x.saturating_add(bx),
+                                monitor_y.saturating_add(by),
+                                bw as i32,
+                                bh as i32,
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null(),
+                            );
+                            if !h.is_null() {
+                                SetWindowLongPtrW(
+                                    h,
+                                    GWLP_USERDATA,
+                                    COLORREF_BORDER_RECORDING as isize,
+                                );
+                                let _ = SetLayeredWindowAttributes(h, 0, 0xFF, LWA_ALPHA);
+                                let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+                                ShowWindow(h, SW_SHOWNOACTIVATE);
+                                state.border_hwnds.push(h);
+                            }
+                        }
+
+                        if state.curtain_hwnds.is_empty() && state.border_hwnds.is_empty() {
+                            let _ = DestroyWindow(ctrl_hwnd);
+                            let _ = tx.send(None);
+                            return;
+                        }
+
+                        let state_raw = Box::into_raw(state);
+                        SetWindowLongPtrW(ctrl_hwnd, GWLP_USERDATA, state_raw as isize);
+                        let _ = tx.send(Some(ctrl_hwnd as usize));
+
+                        let mut msg: MSG = std::mem::zeroed();
+                        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+
+                        let _ = Box::from_raw(state_raw);
+                    }
+                })
+                .ok()?;
+
+            match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(Some(ctrl_hwnd)) => Some(Self {
+                    ctrl_hwnd,
+                    thread: Some(thread),
+                }),
+                _ => {
+                    let _ = thread.join();
+                    None
+                }
+            }
+        }
+
+        pub fn set_state_code(&self, state_code: u8) {
+            if self.ctrl_hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        self.ctrl_hwnd as HWND,
+                        WM_CURTAIN_SET_STATE,
+                        state_code as WPARAM,
+                        0,
+                    );
+                }
+            }
+        }
+
+        pub fn sync_below_slint_bar(&self, bar_window: &slint::Window) {
+            if self.ctrl_hwnd == 0 {
+                return;
+            }
+            if let Some(bar_hwnd) = hwnd_from_slint_window(bar_window) {
+                unsafe {
+                    let _ = PostMessageW(
+                        self.ctrl_hwnd as HWND,
+                        WM_CURTAIN_SYNC_ZORDER,
+                        bar_hwnd as WPARAM,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+
+    impl Drop for WinRecordingCurtain {
+        fn drop(&mut self) {
+            if self.ctrl_hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(self.ctrl_hwnd as HWND, WM_CURTAIN_SHUTDOWN, 0, 0);
+                }
+                self.ctrl_hwnd = 0;
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
             }
         }
     }

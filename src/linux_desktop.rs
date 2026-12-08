@@ -287,25 +287,30 @@ mod x11_shape {
         })
     }
 
-    pub fn apply_window_rects(
+    pub fn apply_window_rects_split(
         conn: &xcb::Connection,
         win: xcb::x::Window,
-        rects: &[(i32, i32, u32, u32)],
+        bounding_rects: &[(i32, i32, u32, u32)],
+        input_rects: &[(i32, i32, u32, u32)],
     ) -> bool {
         let Some(shape_fn) = load_shape_fn() else {
             return false;
         };
-        let xcb_rects: Vec<XcbRectangle> = rects
-            .iter()
-            .filter_map(|&(x, y, w, h)| {
-                Some(XcbRectangle {
-                    x: i16::try_from(x).ok()?,
-                    y: i16::try_from(y).ok()?,
-                    width: u16::try_from(w).ok()?,
-                    height: u16::try_from(h).ok()?,
+        let to_xcb = |rects: &[(i32, i32, u32, u32)]| -> Vec<XcbRectangle> {
+            rects
+                .iter()
+                .filter_map(|&(x, y, w, h)| {
+                    Some(XcbRectangle {
+                        x: i16::try_from(x).ok()?,
+                        y: i16::try_from(y).ok()?,
+                        width: u16::try_from(w).ok()?,
+                        height: u16::try_from(h).ok()?,
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        };
+        let xcb_bounding = to_xcb(bounding_rects);
+        let xcb_input = to_xcb(input_rects);
         let raw_conn = conn.get_raw_conn() as *mut c_void;
         let win_id = xcb::Xid::resource_id(&win);
         unsafe {
@@ -317,8 +322,12 @@ mod x11_shape {
                 win_id,
                 0,
                 0,
-                xcb_rects.len() as u32,
-                xcb_rects.as_ptr(),
+                xcb_bounding.len() as u32,
+                if xcb_bounding.is_empty() {
+                    std::ptr::null()
+                } else {
+                    xcb_bounding.as_ptr()
+                },
             );
             shape_fn(
                 raw_conn,
@@ -328,13 +337,38 @@ mod x11_shape {
                 win_id,
                 0,
                 0,
-                xcb_rects.len() as u32,
-                xcb_rects.as_ptr(),
+                xcb_input.len() as u32,
+                if xcb_input.is_empty() {
+                    std::ptr::null()
+                } else {
+                    xcb_input.as_ptr()
+                },
             );
         }
         let _ = conn.flush();
         true
     }
+
+    pub fn apply_window_rects(
+        conn: &xcb::Connection,
+        win: xcb::x::Window,
+        rects: &[(i32, i32, u32, u32)],
+    ) -> bool {
+        apply_window_rects_split(conn, win, rects, rects)
+    }
+}
+
+/// Applies independent X11 `XShape` bounding and input rectangles to `win`.
+/// Passing an empty `input_rects` slice makes the entire window click-through while keeping
+/// the visual `bounding_rects` visible (used for the Paused state).
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_x11_window_shape_split(
+    conn: &xcb::Connection,
+    win: xcb::x::Window,
+    bounding_rects: &[(i32, i32, u32, u32)],
+    input_rects: &[(i32, i32, u32, u32)],
+) -> bool {
+    x11_shape::apply_window_rects_split(conn, win, bounding_rects, input_rects)
 }
 
 /// Applies an X11 `XShape` bounding + input cutout to the overlay window so the inner

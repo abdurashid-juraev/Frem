@@ -3320,6 +3320,8 @@ dependencies = [
  "tiny-skia 0.12.0",
  "tray-icon",
  "ureq",
+ "wayland-client",
+ "wayland-protocols-wlr",
  "widestring",
  "windows 0.58.0",
  "windows-sys 0.59.0",

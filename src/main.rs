@@ -19,6 +19,9 @@ use localshot::{
     interaction::{self, SelectionMachine},
     linux_desktop,
     recorder::{self, RecorderController, RecordingRegion},
+    recording_curtain::{
+        CurtainGeometry, CurtainVisualState, RecordingBarCallbacks, RecordingCurtain,
+    },
     state::{AppState, SelectionRect},
     updater,
 };
@@ -37,20 +40,6 @@ mod ui {
     slint::include_modules!();
 }
 use ui::*;
-
-/// Cross-platform helper to reset any active OS cutout region on the overlay window.
-fn clear_platform_overlay_cutout(screen_w: u32, screen_h: u32) {
-    #[cfg(target_os = "linux")]
-    {
-        if !linux_desktop::is_wayland_session() && screen_w > 0 && screen_h > 0 {
-            linux_desktop::clear_x11_overlay_cutout(screen_w, screen_h);
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (screen_w, screen_h);
-    }
-}
 
 use capture::MAX_SAFE_TEXTURE_DIM;
 
@@ -520,7 +509,6 @@ fn apply_captured_frame(
             sync_overlay(&overlay_weak, &img);
         }
     }
-    clear_platform_overlay_cutout(w, h);
     overlay.invoke_focus_key_handler();
     if perf_enabled {
         let total_ms = perf_start.elapsed().as_secs_f64() * 1000.0;
@@ -780,6 +768,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let _daemon_state = if is_oneshot {
+        let user_cfg = config::load_user_config();
+        daemon::set_recording_fps(recorder::RecordingFps::from_u32(user_cfg.recording_fps));
+        daemon::set_ask_save_video_dialog(user_cfg.ask_save_video_dialog);
+        daemon::set_dim_outside_while_recording(user_cfg.dim_outside_while_recording);
         None
     } else {
         Some(daemon::init_daemon())
@@ -797,9 +789,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let last_save_dir: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let pending_text_pos: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
     let recorder_ctrl = Arc::new(RecorderController::new());
-    let active_cutout_screen: Arc<Mutex<Option<(u32, u32)>>> = Arc::new(Mutex::new(None));
     let quit_after_save = Arc::new(AtomicBool::new(false));
-    let quit_prompt_open = Arc::new(AtomicBool::new(false));
+    let cancel_confirm_open = Arc::new(AtomicBool::new(false));
+    let cancel_confirm_was_paused = Arc::new(AtomicBool::new(false));
     let overlay_weak = overlay.as_weak();
 
     std::thread_local! {
@@ -807,16 +799,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             const { std::cell::RefCell::new(None) };
         static ACTIVE_RECORDING_BAR: std::cell::RefCell<Option<RecordingBar>> =
             const { std::cell::RefCell::new(None) };
-        static ACTIVE_RECORDING_BORDER: std::cell::RefCell<Option<RecordingBorderWindow>> =
+        static ACTIVE_RECORDING_CURTAIN: std::cell::RefCell<Option<RecordingCurtain>> =
             const { std::cell::RefCell::new(None) };
     }
 
-    // Hide AND drop RecordingBar + RecordingBorderWindow + tear down any X11 cutout overlay
-    // so no surface or OS region ever lingers after recording stops/cancels.
+    // Hide AND drop RecordingBar + decoupled RecordingCurtain so no surface, HWND,
+    // or OS region ever lingers after recording stops, cancels, or quits.
     let destroy_recording_ui = {
         let overlay_weak = overlay_weak.clone();
-        let active_cutout_screen = active_cutout_screen.clone();
+        let cancel_confirm_open = cancel_confirm_open.clone();
+        let cancel_confirm_was_paused = cancel_confirm_was_paused.clone();
         move || {
+            cancel_confirm_open.store(false, Ordering::SeqCst);
+            cancel_confirm_was_paused.store(false, Ordering::SeqCst);
             RECORDING_UI_TIMER.with(|cell| {
                 if let Some(t) = cell.borrow_mut().take() {
                     t.stop();
@@ -828,18 +823,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     drop(bar);
                 }
             });
-            ACTIVE_RECORDING_BORDER.with(|cell| {
-                if let Some(border) = cell.borrow_mut().take() {
-                    let _ = border.hide();
-                    drop(border);
+            ACTIVE_RECORDING_CURTAIN.with(|cell| {
+                if let Some(curtain) = cell.borrow_mut().take() {
+                    drop(curtain);
                 }
             });
-            let cutout_dims = active_cutout_screen.lock().take();
             if let Some(ov) = overlay_weak.upgrade() {
-                if ov.get_overlay_mode() == OverlayMode::Recording || cutout_dims.is_some() {
-                    if let Some((sw, sh)) = cutout_dims {
-                        clear_platform_overlay_cutout(sw, sh);
-                    }
+                if ov.get_overlay_mode() == OverlayMode::Recording {
                     let _ = ov.hide();
                     ov.set_overlay_mode(OverlayMode::Screenshot);
                     ov.set_rec_is_finalizing(false);
@@ -856,8 +846,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pause_recording = {
         let recorder_ctrl = recorder_ctrl.clone();
         let overlay_weak = overlay_weak.clone();
+        let cancel_confirm_open = cancel_confirm_open.clone();
         move || {
-            if !recorder_ctrl.is_active() {
+            if !recorder_ctrl.is_active() || cancel_confirm_open.load(Ordering::SeqCst) {
                 return;
             }
             let paused = recorder_ctrl.toggle_pause();
@@ -871,9 +862,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bar.set_is_paused(paused);
                 }
             });
-            ACTIVE_RECORDING_BORDER.with(|cell| {
-                if let Some(border) = cell.borrow().as_ref() {
-                    border.set_is_paused(paused);
+            ACTIVE_RECORDING_CURTAIN.with(|cell| {
+                if let Some(curtain) = cell.borrow().as_ref() {
+                    curtain.set_state(if paused {
+                        CurtainVisualState::Paused
+                    } else {
+                        CurtainVisualState::Recording
+                    });
                 }
             });
         }
@@ -885,10 +880,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let destroy_recording_ui = destroy_recording_ui.clone();
         let last_save_dir = last_save_dir.clone();
         let quit_after_save = quit_after_save.clone();
+        let cancel_confirm_open = cancel_confirm_open.clone();
         move || {
             let Some(handle) = recorder_ctrl.begin_stop() else {
                 return;
             };
+            cancel_confirm_open.store(false, Ordering::SeqCst);
             // Immediately reflect Finalizing state on UI buttons to prevent double clicks.
             if let Some(ov) = overlay_weak.upgrade() {
                 if ov.get_overlay_mode() == OverlayMode::Recording {
@@ -897,12 +894,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             ACTIVE_RECORDING_BAR.with(|cell| {
                 if let Some(bar) = cell.borrow().as_ref() {
+                    bar.set_is_confirming_cancel(false);
                     bar.set_is_finalizing(true);
                 }
             });
-            ACTIVE_RECORDING_BORDER.with(|cell| {
-                if let Some(border) = cell.borrow().as_ref() {
-                    border.set_is_finalizing(true);
+            ACTIVE_RECORDING_CURTAIN.with(|cell| {
+                if let Some(curtain) = cell.borrow().as_ref() {
+                    curtain.set_state(CurtainVisualState::Finalizing);
                 }
             });
 
@@ -1064,27 +1062,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let set_recording_paused_ui = {
-        let overlay_weak = overlay_weak.clone();
-        move |paused: bool| {
-            if let Some(ov) = overlay_weak.upgrade() {
-                if ov.get_overlay_mode() == OverlayMode::Recording {
-                    ov.set_rec_is_paused(paused);
-                }
-            }
-            ACTIVE_RECORDING_BAR.with(|cell| {
-                if let Some(bar) = cell.borrow().as_ref() {
-                    bar.set_is_paused(paused);
-                }
-            });
-            ACTIVE_RECORDING_BORDER.with(|cell| {
-                if let Some(border) = cell.borrow().as_ref() {
-                    border.set_is_paused(paused);
-                }
-            });
-        }
-    };
-
     let discard_recording = {
         let recorder_ctrl = recorder_ctrl.clone();
         let destroy_recording_ui = destroy_recording_ui.clone();
@@ -1110,109 +1087,121 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let confirm_cancel_or_quit = {
+    // Non-blocking inline cancel confirmation inside RecordingBar / native bar:
+    // auto-pauses recording and switches bar to [Save] [Delete] [Back] without ever
+    // spawning a blocking external zenity/OS dialog on the Slint event loop.
+    let cancel_recording = {
         let recorder_ctrl = recorder_ctrl.clone();
-        let stop_rec = stop_recording_and_save.clone();
         let discard_rec = discard_recording.clone();
-        let set_paused_ui = set_recording_paused_ui.clone();
-        let quit_after_save = quit_after_save.clone();
-        let quit_prompt_open = quit_prompt_open.clone();
-        move |quit_after: bool| {
+        let cancel_confirm_open = cancel_confirm_open.clone();
+        let cancel_confirm_was_paused = cancel_confirm_was_paused.clone();
+        move || {
             match recorder_ctrl.phase() {
-                recorder::RecordingPhase::Idle => {
-                    if quit_after {
-                        let _ = slint::quit_event_loop();
-                    }
-                    return;
-                }
+                recorder::RecordingPhase::Idle
+                | recorder::RecordingPhase::Finalizing
+                | recorder::RecordingPhase::Saving => return,
                 recorder::RecordingPhase::Starting => {
-                    discard_rec(quit_after);
-                    return;
-                }
-                recorder::RecordingPhase::Finalizing | recorder::RecordingPhase::Saving => {
-                    if quit_after {
-                        quit_after_save.store(true, Ordering::SeqCst);
-                    }
+                    discard_rec(false);
                     return;
                 }
                 recorder::RecordingPhase::Recording | recorder::RecordingPhase::Paused => {}
             }
-
-            if quit_prompt_open.swap(true, Ordering::SeqCst) {
+            if cancel_confirm_open.swap(true, Ordering::SeqCst) {
                 return;
             }
-
-            // Auto-pause recording while the confirmation dialog is open so the dialog
-            // itself is not captured into the video if the user chooses Save or Continue.
             let was_paused = recorder_ctrl.is_paused();
+            cancel_confirm_was_paused.store(was_paused, Ordering::SeqCst);
             if !was_paused {
                 recorder_ctrl.set_paused(true);
-                set_paused_ui(true);
             }
-
-            let (title, description) = if quit_after {
-                (
-                    "LocalShot — Recording in Progress",
-                    "A screen recording is currently active.\n\n\
-                     Do you want to save the recording before quitting?\n\
-                     • Yes: Save recording and quit\n\
-                     • No: Discard recording and quit\n\
-                     • Cancel: Continue recording",
-                )
-            } else {
-                (
-                    "LocalShot — Cancel Recording?",
-                    "A screen recording is currently active.\n\n\
-                     Do you want to save this recording instead of deleting it?\n\
-                     • Yes: Save recording\n\
-                     • No: Delete (discard) recording\n\
-                     • Cancel: Continue recording",
-                )
-            };
-
-            let choice = MessageDialog::new()
-                .set_title(title)
-                .set_description(description)
-                .set_buttons(MessageButtons::YesNoCancel)
-                .set_level(MessageLevel::Warning)
-                .show();
-            quit_prompt_open.store(false, Ordering::SeqCst);
-
-            match choice {
-                rfd::MessageDialogResult::Yes => {
-                    if quit_after {
-                        quit_after_save.store(true, Ordering::SeqCst);
-                    }
-                    stop_rec();
+            ACTIVE_RECORDING_BAR.with(|cell| {
+                if let Some(bar) = cell.borrow().as_ref() {
+                    bar.set_is_paused(true);
+                    bar.set_is_confirming_cancel(true);
                 }
-                rfd::MessageDialogResult::No => {
-                    discard_rec(quit_after);
+            });
+            ACTIVE_RECORDING_CURTAIN.with(|cell| {
+                if let Some(curtain) = cell.borrow().as_ref() {
+                    curtain.set_state(CurtainVisualState::ConfirmCancel);
                 }
-                _ => {
-                    if !was_paused && recorder_ctrl.is_active() {
-                        recorder_ctrl.set_paused(false);
-                        set_paused_ui(false);
-                    }
-                }
-            }
+            });
         }
     };
 
-    let cancel_recording = {
-        let confirm_cancel_or_quit = confirm_cancel_or_quit.clone();
+    let confirm_cancel_discard = {
+        let discard_rec = discard_recording.clone();
+        let cancel_confirm_open = cancel_confirm_open.clone();
         move || {
-            confirm_cancel_or_quit(false);
+            cancel_confirm_open.store(false, Ordering::SeqCst);
+            discard_rec(false);
+        }
+    };
+
+    let confirm_cancel_back = {
+        let recorder_ctrl = recorder_ctrl.clone();
+        let cancel_confirm_open = cancel_confirm_open.clone();
+        let cancel_confirm_was_paused = cancel_confirm_was_paused.clone();
+        move || {
+            if !cancel_confirm_open.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            let was_paused = cancel_confirm_was_paused.load(Ordering::SeqCst);
+            if !was_paused && recorder_ctrl.is_active() {
+                recorder_ctrl.set_paused(false);
+            }
+            let now_paused = recorder_ctrl.is_paused();
+            ACTIVE_RECORDING_BAR.with(|cell| {
+                if let Some(bar) = cell.borrow().as_ref() {
+                    bar.set_is_confirming_cancel(false);
+                    bar.set_is_paused(now_paused);
+                }
+            });
+            ACTIVE_RECORDING_CURTAIN.with(|cell| {
+                if let Some(curtain) = cell.borrow().as_ref() {
+                    curtain.set_state(if now_paused {
+                        CurtainVisualState::Paused
+                    } else {
+                        CurtainVisualState::Recording
+                    });
+                }
+            });
+        }
+    };
+
+    // Tray / CLI Quit: non-blocking auto-save-and-quit if recording is active so
+    // the app never freezes and recorded video is never lost.
+    let quit_application = {
+        let recorder_ctrl = recorder_ctrl.clone();
+        let stop_rec = stop_recording_and_save.clone();
+        let discard_rec = discard_recording.clone();
+        let quit_after_save = quit_after_save.clone();
+        move || match recorder_ctrl.phase() {
+            recorder::RecordingPhase::Idle => {
+                let _ = slint::quit_event_loop();
+            }
+            recorder::RecordingPhase::Starting => {
+                discard_rec(true);
+            }
+            recorder::RecordingPhase::Recording | recorder::RecordingPhase::Paused => {
+                quit_after_save.store(true, Ordering::SeqCst);
+                stop_rec();
+            }
+            recorder::RecordingPhase::Finalizing | recorder::RecordingPhase::Saving => {
+                quit_after_save.store(true, Ordering::SeqCst);
+            }
         }
     };
 
     let start_recording_region = {
         let recorder_ctrl = recorder_ctrl.clone();
         let overlay_weak = overlay_weak.clone();
-        let active_cutout_screen = active_cutout_screen.clone();
         let pause_fn_outer = pause_recording.clone();
         let stop_fn_outer = stop_recording_and_save.clone();
         let cancel_fn_outer = cancel_recording.clone();
+        let confirm_discard_outer = confirm_cancel_discard.clone();
+        let confirm_back_outer = confirm_cancel_back.clone();
         let destroy_ui_outer = destroy_recording_ui.clone();
+        let cancel_confirm_open_outer = cancel_confirm_open.clone();
         move |region: RecordingRegion, screen_bounds: Option<(i32, i32, u32, u32)>| {
             let Ok(start_guard) = recorder_ctrl.begin_starting() else {
                 return;
@@ -1222,11 +1211,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let fps = daemon::get_recording_fps();
             let recorder_ctrl_bg = recorder_ctrl.clone();
             let overlay_weak_bg = overlay_weak.clone();
-            let active_cutout_bg = active_cutout_screen.clone();
             let pause_fn_bg = pause_fn_outer.clone();
             let stop_fn_bg = stop_fn_outer.clone();
             let cancel_fn_bg = cancel_fn_outer.clone();
+            let confirm_discard_bg = confirm_discard_outer.clone();
+            let confirm_back_bg = confirm_back_outer.clone();
             let destroy_ui_bg = destroy_ui_outer.clone();
+            let cancel_confirm_open_bg = cancel_confirm_open_outer.clone();
 
             // Run portal handshake + PipeWire/GDI/X11 setup off the Slint UI thread so
             // windows never freeze or become unresponsive to the desktop compositor.
@@ -1245,160 +1236,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     return;
                                 }
 
-                                // Recording UI strategy:
-                                // - On Windows: click-through `RecordingBorderWindow` (for area recording)
-                                //   + standalone floating `RecordingBar` (excluded from capture via
-                                //   WDA_EXCLUDEFROMCAPTURE), so other windows stay 100% clickable and
-                                //   Stop/Pause controls can NEVER be clipped by a window cutout hole.
-                                // - On Linux X11: XShape cutout overlay ONLY when the control bar fits
-                                //   strictly outside the hole; otherwise falls back to floating `RecordingBar`.
-                                // - On Wayland / Full Screen: floating `RecordingBar`.
-                                #[cfg(target_os = "linux")]
-                                let use_x11_cutout_candidate = !linux_desktop::is_wayland_session();
-                                #[cfg(not(target_os = "linux"))]
-                                let use_x11_cutout_candidate = false;
-
-                                #[cfg(target_os = "windows")]
-                                if screen_bounds.is_some() {
-                                    if let Ok(border) = RecordingBorderWindow::new() {
-                                        border.set_is_paused(false);
-                                        border.set_is_finalizing(false);
-                                        let bx = region.x.saturating_sub(2);
-                                        let by = region.y.saturating_sub(2);
-                                        let bw = region.width.saturating_add(4);
-                                        let bh = region.height.saturating_add(4);
-                                        border.window().set_position(PhysicalPosition::new(bx, by));
-                                        border.window().set_size(PhysicalSize::new(bw, bh));
-                                        if border.show().is_ok() {
-                                            border
-                                                .window()
-                                                .set_position(PhysicalPosition::new(bx, by));
-                                            border.window().set_size(PhysicalSize::new(bw, bh));
-                                            let excluded =
-                                                windows_platform::setup_recording_border_window(
-                                                    border.window(),
-                                                );
-                                            if excluded {
-                                                ACTIVE_RECORDING_BORDER.with(|cell| {
-                                                    if let Some(old) =
-                                                        cell.borrow_mut().replace(border)
-                                                    {
-                                                        let _ = old.hide();
-                                                        drop(old);
-                                                    }
-                                                });
-                                            } else {
-                                                // Older Win10 < 2004 without WDA_EXCLUDEFROMCAPTURE:
-                                                // hide border so it never leaks into the recorded video.
-                                                let _ = border.hide();
-                                            }
-                                        }
-                                    }
-                                }
-
-                                let mut using_cutout_overlay = false;
-                                if use_x11_cutout_candidate {
-                                    if let (Some((sx, sy, sw, sh)), Some(ov)) =
-                                        (screen_bounds, overlay_weak_bg.upgrade())
-                                    {
-                                        let hole_x = region.x - sx;
-                                        let hole_y = region.y - sy;
-                                        let curtain_rects = geometry::compute_cutout_curtain_rects(
-                                            sw,
-                                            sh,
-                                            hole_x,
-                                            hole_y,
-                                            region.width,
-                                            region.height,
-                                        );
-                                        if !curtain_rects.is_empty() {
-                                            ov.set_background_image(slint::Image::default());
-                                            ov.set_bg_tiles(slint::ModelRc::default());
-                                            clear_preview_layer(&ov);
-                                            ov.set_overlay_mode(OverlayMode::Recording);
-                                            ov.set_rec_elapsed_text("00:00".into());
-                                            ov.set_rec_fps_text(
-                                                format!("{} FPS", fps.as_u32()).into(),
-                                            );
-                                            ov.set_rec_is_paused(false);
-                                            ov.set_rec_is_finalizing(false);
-                                            ov.set_show_toolbars(false);
-
-                                            // Position first so scale_factor() matches the target monitor.
-                                            position_and_show_overlay(&ov, sx, sy, sw, sh);
-
-                                            let scale = ov.window().scale_factor().max(1.0);
-                                            let (lx, ly, lw, lh) = coord::physical_to_logical_rect(
-                                                hole_x,
-                                                hole_y,
-                                                region.width,
-                                                region.height,
-                                                scale,
-                                            );
-                                            let screen_logical = (
-                                                coord::physical_to_logical(sw as f32, scale),
-                                                coord::physical_to_logical(sh as f32, scale),
-                                            );
-                                            let hole_rect = interaction::RectF {
-                                                x: lx,
-                                                y: ly,
-                                                w: lw,
-                                                h: lh,
-                                            };
-                                            let (bx, by) =
-                                                interaction::calculate_single_bar_position(
-                                                    hole_rect,
-                                                    screen_logical,
-                                                    (316.0, 46.0),
-                                                );
-                                            let bar_rect = interaction::RectF {
-                                                x: bx,
-                                                y: by,
-                                                w: 316.0,
-                                                h: 46.0,
-                                            };
-
-                                            // Only use cutout overlay if the control bar fits strictly
-                                            // outside the cutout hole (never clipped!).
-                                            if !bar_rect.overlaps(&hole_rect) {
-                                                ov.set_sel_x(lx);
-                                                ov.set_sel_y(ly);
-                                                ov.set_sel_w(lw);
-                                                ov.set_sel_h(lh);
-                                                ov.set_rec_bar_x(bx);
-                                                ov.set_rec_bar_y(by);
-
-                                                #[cfg(target_os = "linux")]
-                                                let cutout_ok =
-                                                    linux_desktop::set_x11_overlay_cutout(
-                                                        sw,
-                                                        sh,
-                                                        hole_x,
-                                                        hole_y,
-                                                        region.width,
-                                                        region.height,
-                                                    );
-                                                #[cfg(not(target_os = "linux"))]
-                                                let cutout_ok = false;
-
-                                                if cutout_ok {
-                                                    *active_cutout_bg.lock() = Some((sw, sh));
-                                                    daemon::set_overlay_active(true);
-                                                    using_cutout_overlay = true;
-                                                }
-                                            }
-
-                                            if !using_cutout_overlay {
-                                                let _ = ov.hide();
-                                                ov.set_overlay_mode(OverlayMode::Screenshot);
-                                                daemon::set_overlay_active(false);
-                                            }
-                                        }
-                                    }
+                                // Decoupled Recording Curtain + Control Bar strategy:
+                                // - Windows: Native Win32 4-strip layered curtain + 4-strip 2px
+                                //   outer border (0 MB RAM, 0 GPU context, exact physical DPI)
+                                //   stacked directly below Slint `RecordingBar` (WDA_EXCLUDEFROMCAPTURE).
+                                // - Linux X11: Native XCB 32-bit ARGB + XShape curtain alongside
+                                //   Slint `RecordingBar`.
+                                // - Linux Wayland (auto-cascade):
+                                //   1) Native `wlr-layer-shell` (Layer::Top curtain + Layer::Overlay bar)
+                                //   2) GNOME XWayland `XShape` curtain + stacked XWayland bar
+                                //   3) Standalone Slint `RecordingBar` fallback.
+                                // - Full Screen (`screen_bounds == None`): Standalone `RecordingBar`.
+                                let mut curtain_owns_bar = false;
+                                if let Some((sx, sy, sw, sh)) = screen_bounds {
+                                    let geom = CurtainGeometry {
+                                        monitor_x: sx,
+                                        monitor_y: sy,
+                                        monitor_w: sw,
+                                        monitor_h: sh,
+                                        hole_x: region.x - sx,
+                                        hole_y: region.y - sy,
+                                        hole_w: region.width,
+                                        hole_h: region.height,
+                                    };
+                                    let pause_cb = pause_fn_bg.clone();
+                                    let stop_cb = stop_fn_bg.clone();
+                                    let cancel_cb = cancel_fn_bg.clone();
+                                    let discard_cb = confirm_discard_bg.clone();
+                                    let back_cb = confirm_back_bg.clone();
+                                    let callbacks = RecordingBarCallbacks {
+                                        on_pause: Arc::new(move || {
+                                            let f = pause_cb.clone();
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                run_guarded("curtain_bar_pause", &f);
+                                            });
+                                        }),
+                                        on_stop: Arc::new(move || {
+                                            let f = stop_cb.clone();
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                run_guarded("curtain_bar_stop", &f);
+                                            });
+                                        }),
+                                        on_cancel: Arc::new(move || {
+                                            let f = cancel_cb.clone();
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                run_guarded("curtain_bar_cancel", &f);
+                                            });
+                                        }),
+                                        on_confirm_discard: Arc::new(move || {
+                                            let f = discard_cb.clone();
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                run_guarded("curtain_bar_confirm_discard", &f);
+                                            });
+                                        }),
+                                        on_confirm_back: Arc::new(move || {
+                                            let f = back_cb.clone();
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                run_guarded("curtain_bar_confirm_back", &f);
+                                            });
+                                        }),
+                                    };
+                                    let dim_outside = daemon::get_dim_outside_while_recording();
+                                    let curtain = RecordingCurtain::spawn(
+                                        geom,
+                                        dim_outside,
+                                        fps.as_u32(),
+                                        Some(callbacks),
+                                    );
+                                    curtain_owns_bar =
+                                        curtain.as_ref().is_some_and(|c| c.owns_control_bar());
+                                    ACTIVE_RECORDING_CURTAIN.with(|cell| {
+                                        *cell.borrow_mut() = curtain;
+                                    });
                                 }
 
                                 let mut bar_weak_opt: Option<slint::Weak<RecordingBar>> = None;
-                                if !using_cutout_overlay {
+                                if !curtain_owns_bar {
                                     let bar = match RecordingBar::new() {
                                         Ok(b) => b,
                                         Err(e) => {
@@ -1427,6 +1340,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let cancel_fn = cancel_fn_bg.clone();
                                         bar.on_cancel_requested(move || {
                                             run_guarded("recording_bar_cancel", &cancel_fn);
+                                        });
+                                    }
+                                    {
+                                        let discard_fn = confirm_discard_bg.clone();
+                                        bar.on_cancel_discard_requested(move || {
+                                            run_guarded(
+                                                "recording_bar_cancel_discard",
+                                                &discard_fn,
+                                            );
+                                        });
+                                    }
+                                    {
+                                        let back_fn = confirm_back_bg.clone();
+                                        bar.on_cancel_back_requested(move || {
+                                            run_guarded("recording_bar_cancel_back", &back_fn);
                                         });
                                     }
                                     {
@@ -1500,13 +1428,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     bar.set_is_finalizing(false);
 
                                     let scale = bar.window().scale_factor().max(1.0);
-                                    let bar_w_phys = (316.0 * scale).round() as i32;
-                                    let bar_h_phys = (46.0 * scale).round() as i32;
-                                    let bar_x = region.x + ((region.width as i32) - bar_w_phys) / 2;
-                                    let bar_y = if region.y >= bar_h_phys + 16 {
-                                        region.y - bar_h_phys - 12
+                                    let bar_w_phys = (320.0 * scale).round() as u32;
+                                    let bar_h_phys = (48.0 * scale).round() as u32;
+                                    let margin_phys = (12.0 * scale).round() as i32;
+                                    let (bar_x, bar_y) = if let Some((sx, sy, sw, sh)) = screen_bounds
+                                    {
+                                        geometry::compute_recording_bar_position(
+                                            sx,
+                                            sy,
+                                            sw,
+                                            sh,
+                                            region.x,
+                                            region.y,
+                                            region.width,
+                                            region.height,
+                                            bar_w_phys,
+                                            bar_h_phys,
+                                            margin_phys,
+                                        )
                                     } else {
-                                        region.y + 12
+                                        let bx = region.x
+                                            + ((region.width as i32) - (bar_w_phys as i32)) / 2;
+                                        let by = region.y + margin_phys;
+                                        (bx, by)
                                     };
                                     bar.window()
                                         .set_position(PhysicalPosition::new(bar_x, bar_y));
@@ -1516,14 +1460,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     // Re-read scale_factor after moving to target monitor for mixed-DPI accuracy.
                                     let real_scale = bar.window().scale_factor().max(1.0);
                                     if (real_scale - scale).abs() > 0.01 {
-                                        let bw_p = (320.0 * real_scale).round() as i32;
-                                        let bh_p = (48.0 * real_scale).round() as i32;
-                                        let rx = region.x + ((region.width as i32) - bw_p) / 2;
-                                        let ry = if region.y >= bh_p + 16 {
-                                            region.y - bh_p - 12
-                                        } else {
-                                            region.y + 12
-                                        };
+                                        let bw_p = (320.0 * real_scale).round() as u32;
+                                        let bh_p = (48.0 * real_scale).round() as u32;
+                                        let m_p = (12.0 * real_scale).round() as i32;
+                                        let (rx, ry) =
+                                            if let Some((sx, sy, sw, sh)) = screen_bounds {
+                                                geometry::compute_recording_bar_position(
+                                                    sx,
+                                                    sy,
+                                                    sw,
+                                                    sh,
+                                                    region.x,
+                                                    region.y,
+                                                    region.width,
+                                                    region.height,
+                                                    bw_p,
+                                                    bh_p,
+                                                    m_p,
+                                                )
+                                            } else {
+                                                let bx = region.x
+                                                    + ((region.width as i32) - (bw_p as i32)) / 2;
+                                                (bx, region.y + m_p)
+                                            };
                                         bar.window().set_position(PhysicalPosition::new(rx, ry));
                                     }
                                     let _ = bar.window().with_winit_window(|w| {
@@ -1536,6 +1495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if linux_desktop::is_wayland_session() {
                                         let last_x_logical =
                                             std::rc::Rc::new(std::cell::Cell::new(0.0_f64));
+                                        let confirm_flag = cancel_confirm_open_bg.clone();
                                         bar.window().on_winit_window_event(
                                             move |slint_win, event| {
                                                 use slint::winit_030::winit::event::{
@@ -1555,7 +1515,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         state: ElementState::Pressed,
                                                         button: MouseButton::Left,
                                                         ..
-                                                    } if last_x_logical.get() < 170.0 => {
+                                                    } if last_x_logical.get()
+                                                        < if confirm_flag.load(Ordering::Relaxed) {
+                                                            104.0
+                                                        } else {
+                                                            170.0
+                                                        } =>
+                                                    {
                                                         // Intercept drag BEFORE Slint sees Pressed
                                                         // so WinitWindowAdapter::pressed and Slint's
                                                         // TouchArea grabber are NEVER set -> zero
@@ -1574,6 +1540,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     #[cfg(target_os = "windows")]
                                     let _ =
                                         windows_platform::setup_recording_bar_window(bar.window());
+
+                                    ACTIVE_RECORDING_CURTAIN.with(|cell| {
+                                        if let Some(curtain) = cell.borrow().as_ref() {
+                                            curtain.sync_below_bar_window(bar.window());
+                                        }
+                                    });
 
                                     ACTIVE_RECORDING_BAR.with(|cell| {
                                         if let Some(old) = cell.borrow_mut().replace(bar) {
@@ -1623,9 +1595,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             return;
                                         }
                                         let ms = ctrl_t.elapsed_ms();
+                                        let elapsed_fmt = recorder::format_duration_ms(ms);
                                         let elapsed_str: slint::SharedString =
-                                            recorder::format_duration_ms(ms).into();
+                                            elapsed_fmt.as_str().into();
                                         let paused = ctrl_t.is_paused();
+                                        let is_active = ctrl_t.is_active();
+                                        let confirming =
+                                            cancel_confirm_open_bg.load(Ordering::Relaxed);
                                         if let Some(ov) = ov_weak_t.upgrade() {
                                             if ov.get_overlay_mode() == OverlayMode::Recording {
                                                 ov.set_rec_elapsed_text(elapsed_str.clone());
@@ -1638,9 +1614,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 b.set_is_paused(paused);
                                             }
                                         }
-                                        ACTIVE_RECORDING_BORDER.with(|cell| {
-                                            if let Some(border) = cell.borrow().as_ref() {
-                                                border.set_is_paused(paused);
+                                        ACTIVE_RECORDING_CURTAIN.with(|cell| {
+                                            if let Some(curtain) = cell.borrow().as_ref() {
+                                                curtain.set_elapsed(&elapsed_fmt);
+                                                if is_active && !confirming {
+                                                    curtain.set_state(if paused {
+                                                        CurtainVisualState::Paused
+                                                    } else {
+                                                        CurtainVisualState::Recording
+                                                    });
+                                                }
                                             }
                                         });
                                     },
@@ -1830,13 +1813,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         {
-            let confirm_quit = confirm_cancel_or_quit.clone();
+            let quit_app = quit_application.clone();
             daemon::set_quit_callback(move || {
-                let confirm_quit = confirm_quit.clone();
+                let quit_app = quit_app.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    run_guarded("daemon_quit", || {
-                        confirm_quit(true);
-                    });
+                    run_guarded("daemon_quit", &quit_app);
                 });
             });
         }
