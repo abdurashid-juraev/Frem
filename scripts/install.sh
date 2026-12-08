@@ -16,8 +16,30 @@ if ! command -v cargo >/dev/null 2>&1; then
     fi
 fi
 
+# Prefer system pkg-config so any wrapper in ~/.cargo/bin doesn't shadow it
+if [ -z "${PKG_CONFIG:-}" ] && [ -x /usr/bin/pkg-config ]; then
+    export PKG_CONFIG=/usr/bin/pkg-config
+fi
+
 echo "Building release binary..."
 cargo build --release --manifest-path "$DIR/Cargo.toml"
+
+# Stop running legacy LocalShot or previous Frem daemons cleanly
+if command -v localshot >/dev/null 2>&1; then
+    localshot --quit 2>/dev/null || true
+fi
+if [ -x "$BIN_DIR/frem" ]; then
+    "$BIN_DIR/frem" --quit 2>/dev/null || true
+fi
+pkill -x localshot 2>/dev/null || true
+pkill -x frem 2>/dev/null || true
+
+# Clean up legacy LocalShot installation artifacts
+rm -f \
+    "$BIN_DIR/localshot" \
+    "$APP_DIR/localshot.desktop" \
+    "$AUTOSTART_DIR/localshot.desktop" \
+    "$ICON_DIR/localshot.svg"
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR" "$AUTOSTART_DIR"
 
@@ -35,8 +57,12 @@ if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR" 2>/dev/null || true
 fi
 
+# Start the new Frem daemon in the background
+nohup "$BIN_DIR/frem" --daemon >/dev/null 2>&1 &
+
 echo "Frem installed successfully!"
 echo "  Binary:    $BIN_DIR/frem"
 echo "  Desktop:   $APP_DIR/frem.desktop"
 echo "  Autostart: $AUTOSTART_DIR/frem.desktop"
 echo "  Icon:      $ICON_DIR/frem.svg"
+echo "  Daemon:    started in background"
