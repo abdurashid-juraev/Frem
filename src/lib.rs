@@ -14,6 +14,8 @@ pub mod recording_curtain;
 pub mod state;
 pub mod updater;
 #[cfg(target_os = "linux")]
+pub mod wayland_capture;
+#[cfg(target_os = "linux")]
 pub mod wayland_recorder;
 #[cfg(target_os = "windows")]
 pub mod windows_capture;

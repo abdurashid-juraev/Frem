@@ -4,10 +4,12 @@
 //! spawning external processes. Saves the portal `restore_token` in `UserConfig` so
 //! subsequent recordings on GNOME/KDE skip the permission dialog automatically.
 
+use crate::capture::{CaptureError, RawCapturedFrame};
 use crate::config;
 use crate::recorder::{FrameCapturer, RecordingRegion};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
-use ashpd::desktop::{PersistMode, Session};
+use ashpd::desktop::{PersistMode, ResponseError, Session};
+use image::RgbaImage;
 use parking_lot::{Condvar, Mutex};
 use pipewire as pw;
 use pw::{properties::properties, spa};
@@ -41,43 +43,66 @@ struct SharedFrameSlot {
 struct PortalSessionInfo {
     node_id: u32,
     pw_fd: OwnedFd,
+    position: (i32, i32),
     _session: Session<'static, Screencast<'static>>,
 }
 
+fn classify_screencast_ashpd_err(stage: &str, err: ashpd::Error) -> CaptureError {
+    match err {
+        ashpd::Error::Response(ResponseError::Cancelled)
+        | ashpd::Error::Portal(ashpd::PortalError::Cancelled(_)) => CaptureError::Canceled,
+        ashpd::Error::Portal(ashpd::PortalError::NotAllowed(msg)) => {
+            CaptureError::PermissionDenied(format!("{}: {}", stage, msg))
+        }
+        ashpd::Error::PortalNotFound(iface) => {
+            CaptureError::BackendUnavailable(format!("{}: portal `{}` not found", stage, iface))
+        }
+        ashpd::Error::Response(ResponseError::Other) => {
+            CaptureError::PermissionDenied(format!("{}: portal rejected request", stage))
+        }
+        ashpd::Error::NoResponse => {
+            CaptureError::Transient(format!("{}: portal returned no response", stage))
+        }
+        other => CaptureError::Transient(format!("{}: {}", stage, other)),
+    }
+}
+
 /// Opens a Wayland ScreenCast portal session via `ashpd` and returns the PipeWire node ID and FD.
-fn open_portal_screencast() -> Result<PortalSessionInfo, String> {
+fn open_portal_screencast_with_cursor(
+    cursor_mode: CursorMode,
+) -> Result<PortalSessionInfo, CaptureError> {
     let saved_token = config::load_user_config().wayland_restore_token;
 
     futures_executor::block_on(async move {
         let proxy = Screencast::new()
             .await
-            .map_err(|e| format!("Failed to connect to Wayland ScreenCast portal: {}", e))?;
+            .map_err(|e| classify_screencast_ashpd_err("ScreenCast connect", e))?;
 
         let session = proxy
             .create_session()
             .await
-            .map_err(|e| format!("Failed to create ScreenCast portal session: {}", e))?;
+            .map_err(|e| classify_screencast_ashpd_err("ScreenCast create_session", e))?;
 
         proxy
             .select_sources(
                 &session,
-                CursorMode::Embedded,
+                cursor_mode,
                 SourceType::Monitor.into(),
                 false,
                 saved_token.as_deref(),
                 PersistMode::ExplicitlyRevoked,
             )
             .await
-            .map_err(|e| format!("ScreenCast SelectSources failed: {}", e))?
+            .map_err(|e| classify_screencast_ashpd_err("ScreenCast SelectSources", e))?
             .response()
-            .map_err(|e| format!("ScreenCast source selection rejected: {}", e))?;
+            .map_err(|e| classify_screencast_ashpd_err("ScreenCast SelectSources response", e))?;
 
         let response = proxy
             .start(&session, None)
             .await
-            .map_err(|e| format!("ScreenCast Start failed: {}", e))?
+            .map_err(|e| classify_screencast_ashpd_err("ScreenCast Start", e))?
             .response()
-            .map_err(|e| format!("ScreenCast permission cancelled or denied: {}", e))?;
+            .map_err(|e| classify_screencast_ashpd_err("ScreenCast Start response", e))?;
 
         if let Some(new_token) = response.restore_token() {
             let mut cfg = config::load_user_config();
@@ -87,23 +112,138 @@ fn open_portal_screencast() -> Result<PortalSessionInfo, String> {
             }
         }
 
-        let stream = response
-            .streams()
-            .first()
-            .ok_or_else(|| "Wayland ScreenCast portal returned no video streams.".to_string())?;
+        let stream = response.streams().first().ok_or_else(|| {
+            CaptureError::BackendUnavailable(
+                "Wayland ScreenCast portal returned no video streams.".to_string(),
+            )
+        })?;
         let node_id = stream.pipe_wire_node_id();
+        let position = stream.position().unwrap_or((0, 0));
 
         let pw_fd = proxy
             .open_pipe_wire_remote(&session)
             .await
-            .map_err(|e| format!("Failed to open PipeWire remote FD: {}", e))?;
+            .map_err(|e| classify_screencast_ashpd_err("ScreenCast open_pipe_wire_remote", e))?;
 
         Ok(PortalSessionInfo {
             node_id,
             pw_fd,
+            position,
             _session: session,
         })
     })
+}
+
+fn open_portal_screencast() -> Result<PortalSessionInfo, String> {
+    open_portal_screencast_with_cursor(CursorMode::Embedded).map_err(|e| e.to_string())
+}
+
+/// Captures a single still screenshot frame via `xdg-desktop-portal` ScreenCast + PipeWire.
+///
+/// Reuses `UserConfig::wayland_restore_token` so GNOME/KDE skip the permission prompt on
+/// subsequent captures once authorized. Used as Tier 3 fallback when `wlr-screencopy` and
+/// `org.freedesktop.portal.Screenshot` cannot capture.
+pub fn capture_single_frame_via_screencast() -> Result<RawCapturedFrame, CaptureError> {
+    let PortalSessionInfo {
+        node_id,
+        pw_fd,
+        position: (pos_x, pos_y),
+        _session: session,
+    } = open_portal_screencast_with_cursor(CursorMode::Hidden)?;
+    let mut session = Some(session);
+
+    let slot = Arc::new(SharedFrameSlot {
+        state: Mutex::new(LatestFrame {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+            ready: false,
+            fatal_error: None,
+            trace: Vec::new(),
+        }),
+        condvar: Condvar::new(),
+        paused: AtomicBool::new(false),
+        quit_flag: AtomicBool::new(false),
+    });
+
+    let (quit_tx, quit_rx) = pw::channel::channel::<()>();
+    let slot_worker = slot.clone();
+
+    let pw_thread = match thread::Builder::new()
+        .name("frem-pipewire-still".into())
+        .spawn(move || {
+            run_pipewire_loop(pw_fd, node_id, quit_rx, slot_worker);
+        }) {
+        Ok(handle) => handle,
+        Err(e) => {
+            if let Some(s) = session.take() {
+                let _ = thread::Builder::new()
+                    .name("frem-portal-close".into())
+                    .spawn(move || {
+                        let _ = futures_executor::block_on(s.close());
+                    });
+            }
+            return Err(CaptureError::Transient(format!(
+                "Failed to spawn PipeWire still thread: {}",
+                e
+            )));
+        }
+    };
+
+    // Wait up to 4 seconds for the first negotiated PipeWire video frame.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let result = {
+        let mut guard = slot.state.lock();
+        while !guard.ready && guard.fatal_error.is_none() {
+            let res = slot.condvar.wait_until(&mut guard, deadline);
+            if res.timed_out() {
+                break;
+            }
+        }
+        if let Some(err) = guard.fatal_error.clone() {
+            Err(CaptureError::Transient(format!(
+                "PipeWire still capture error: {}",
+                err
+            )))
+        } else if !guard.ready || guard.width == 0 || guard.height == 0 {
+            let trace_str = guard.trace.join(" -> ");
+            Err(CaptureError::Transient(format!(
+                "Timed out waiting for PipeWire still frame (trace: {})",
+                trace_str
+            )))
+        } else {
+            let width = guard.width;
+            let height = guard.height;
+            let rgba = std::mem::take(&mut guard.rgba);
+            match RgbaImage::from_raw(width, height, rgba) {
+                Some(raw_image) => Ok(RawCapturedFrame {
+                    raw_image,
+                    x: pos_x,
+                    y: pos_y,
+                    width,
+                    height,
+                }),
+                None => Err(CaptureError::Transient(
+                    "PipeWire returned invalid RGBA buffer dimensions.".to_string(),
+                )),
+            }
+        }
+    };
+
+    slot.quit_flag.store(true, Ordering::SeqCst);
+    let _ = quit_tx.send(());
+    let _ = pw_thread.join();
+
+    // Close the portal D-Bus session off-thread so a slow portal daemon never delays UI opening.
+    if let Some(s) = session.take() {
+        let _ = thread::Builder::new()
+            .name("frem-portal-close".into())
+            .spawn(move || {
+                let _ = futures_executor::block_on(s.close());
+            });
+    }
+
+    result
 }
 
 /// Native Wayland PipeWire region capturer implementing [`FrameCapturer`].

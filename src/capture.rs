@@ -1,10 +1,112 @@
 use image::RgbaImage;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::error::Error;
-use xcap::Monitor;
+use std::fmt;
 
 /// Safe conservative GPU texture dimension floor across VMs, RDP, and older GPUs.
 pub const MAX_SAFE_TEXTURE_DIM: u32 = 4096;
+
+/// Typed screen capture errors so callers can cleanly distinguish intentional user
+/// cancellation, recoverable transient races, permission blocks, and backend failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureError {
+    /// User explicitly canceled a system capture or permission dialog.
+    /// Callers must NOT retry and must NOT display an error dialog.
+    Canceled,
+    /// OS or desktop portal denied screen capture permission.
+    PermissionDenied(String),
+    /// Frame was blocked by DRM/protected content, UAC secure desktop, or XWayland isolation.
+    ProtectedOrBlackFrame(String),
+    /// Recoverable transient failure (hotkey grab race, display mode switch, DXGI access lost, D-Bus busy).
+    Transient(String),
+    /// No supported backend or monitor was available on this system.
+    BackendUnavailable(String),
+}
+
+impl CaptureError {
+    /// Returns `true` if the user explicitly canceled capture.
+    pub fn is_canceled(&self) -> bool {
+        matches!(self, Self::Canceled)
+    }
+
+    /// Returns `true` only for transient failures where an automatic retry with backoff helps.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Transient(_))
+    }
+
+    /// Formats a clear, actionable user-facing error message.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Canceled => "Screen capture was canceled.".to_string(),
+            Self::PermissionDenied(detail) => {
+                #[cfg(target_os = "linux")]
+                {
+                    format!(
+                        "Screen capture permission was denied.\n{}\n\nTip: On GNOME/KDE Wayland, allow Frem in your desktop screenshot / screen-sharing settings (or reset portal permissions with `flatpak permission-reset` / system settings).",
+                        detail
+                    )
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    format!(
+                        "Screen capture permission was denied.\n{}\n\nTip: Check Windows privacy/security settings or avoid capturing elevated/UAC windows from a non-elevated session.",
+                        detail
+                    )
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                {
+                    format!("Screen capture permission was denied.\n{}", detail)
+                }
+            }
+            Self::ProtectedOrBlackFrame(detail) => {
+                #[cfg(target_os = "windows")]
+                {
+                    format!(
+                        "Captured frame is completely black (possible DRM/protected content, UAC secure desktop, or exclusive fullscreen restriction).\n{}",
+                        detail
+                    )
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    format!(
+                        "Captured frame is completely black (possible XWayland isolation or DRM/protected content).\n{}",
+                        detail
+                    )
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                {
+                    format!("Captured frame is completely black.\n{}", detail)
+                }
+            }
+            Self::Transient(detail) => {
+                format!(
+                    "Screen capture failed due to a temporary display or portal state.\n{}\n\nPlease try again.",
+                    detail
+                )
+            }
+            Self::BackendUnavailable(detail) => {
+                format!(
+                    "No working screen capture backend succeeded.\n{}",
+                    detail
+                )
+            }
+        }
+    }
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Canceled => write!(f, "Capture canceled by user"),
+            Self::PermissionDenied(msg) => write!(f, "Permission denied: {}", msg),
+            Self::ProtectedOrBlackFrame(msg) => write!(f, "Protected or black frame: {}", msg),
+            Self::Transient(msg) => write!(f, "Transient capture error: {}", msg),
+            Self::BackendUnavailable(msg) => write!(f, "Capture backend unavailable: {}", msg),
+        }
+    }
+}
+
+impl Error for CaptureError {}
 
 #[allow(dead_code)]
 pub struct CapturedFrame {
@@ -16,7 +118,7 @@ pub struct CapturedFrame {
     pub height: u32,
 }
 
-/// Abstract screen capturing service for SOLID Dependency Inversion & testability
+/// Abstract screen capturing service for SOLID Dependency Inversion & testability.
 pub trait ScreenCapturer {
     fn capture(&self) -> Result<CapturedFrame, Box<dyn Error>>;
 }
@@ -25,7 +127,7 @@ pub struct HardwareScreenCapturer;
 
 impl ScreenCapturer for HardwareScreenCapturer {
     fn capture(&self) -> Result<CapturedFrame, Box<dyn Error>> {
-        capture_screen()
+        capture_screen().map_err(|e| Box::new(e) as Box<dyn Error>)
     }
 }
 
@@ -71,12 +173,76 @@ pub struct RawCapturedFrame {
     pub height: u32,
 }
 
+/// Safely crops `img` to `(rel_x, rel_y, width, height)` clamped within the image bounds.
+/// Returns `None` if the requested rectangle does not overlap `img` or is empty.
+pub fn crop_image_clamped(
+    img: &RgbaImage,
+    rel_x: i32,
+    rel_y: i32,
+    width: u32,
+    height: u32,
+) -> Option<RgbaImage> {
+    let (img_w, img_h) = img.dimensions();
+    if img_w == 0 || img_h == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let x0 = rel_x.max(0) as u32;
+    let y0 = rel_y.max(0) as u32;
+    if x0 >= img_w || y0 >= img_h {
+        return None;
+    }
+    let x1 = (rel_x.saturating_add(width as i32)).clamp(0, img_w as i32) as u32;
+    let y1 = (rel_y.saturating_add(height as i32)).clamp(0, img_h as i32) as u32;
+    let crop_w = x1.saturating_sub(x0);
+    let crop_h = y1.saturating_sub(y0);
+    if crop_w == 0 || crop_h == 0 {
+        return None;
+    }
+    if x0 == 0 && y0 == 0 && crop_w == img_w && crop_h == img_h {
+        return Some(img.clone());
+    }
+    Some(image::imageops::crop_imm(img, x0, y0, crop_w, crop_h).to_image())
+}
+
 /// Captures the monitor under the cursor (falling back to primary or first available monitor)
 /// as a `Send`-safe raw RGBA buffer + monitor bounds, without creating any UI-thread `slint::Image`.
-pub fn capture_raw_screen() -> Result<RawCapturedFrame, Box<dyn Error>> {
-    let monitors = Monitor::all()?;
+///
+/// Platform backends:
+/// - **Linux Wayland:** Native 3-tier hybrid (`wlr-screencopy` -> `ashpd` Screenshot portal -> `ScreenCast` + PipeWire).
+/// - **Linux X11:** `xcap` / XCB capture with typed error mapping.
+/// - **Windows:** Native 2-tier hybrid (Hardened Win32 GDI `SRCCOPY|CAPTUREBLT` -> DXGI Desktop Duplication fallback).
+pub fn capture_raw_screen() -> Result<RawCapturedFrame, CaptureError> {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::linux_desktop::is_wayland_session() {
+            crate::wayland_capture::capture_wayland_screen()
+        } else {
+            capture_xcap_screen()
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_capture::capture_windows_still_screen()
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        capture_xcap_screen()
+    }
+}
+
+/// X11 / generic monitor capture via `xcap`.
+#[cfg(not(target_os = "windows"))]
+fn capture_xcap_screen() -> Result<RawCapturedFrame, CaptureError> {
+    use xcap::Monitor;
+
+    let monitors = Monitor::all()
+        .map_err(|e| CaptureError::BackendUnavailable(format!("Monitor enumeration failed: {}", e)))?;
     if monitors.is_empty() {
-        return Err("No monitor detected on system for screen capture".into());
+        return Err(CaptureError::BackendUnavailable(
+            "No monitor detected on system for screen capture.".to_string(),
+        ));
     }
 
     // Try monitor under the cursor first; fallback to primary monitor; then first available
@@ -85,18 +251,23 @@ pub fn capture_raw_screen() -> Result<RawCapturedFrame, Box<dyn Error>> {
         .and_then(|(cx, cy)| Monitor::from_point(cx, cy).ok())
         .or_else(|| monitors.iter().find(|m| m.is_primary()).cloned())
         .or_else(|| monitors.first().cloned())
-        .ok_or("Failed to select active monitor")?;
+        .ok_or_else(|| {
+            CaptureError::BackendUnavailable("Failed to select active monitor.".to_string())
+        })?;
 
     let x = monitor.x();
     let y = monitor.y();
-    let raw_image = monitor.capture_image()?;
+    let raw_image = monitor
+        .capture_image()
+        .map_err(|e| CaptureError::Transient(format!("X11 monitor capture failed: {}", e)))?;
+
     if is_all_black_frame(&raw_image) {
-        #[cfg(target_os = "windows")]
-        let msg = "Captured frame is completely black (possible DRM/protected content, UAC secure desktop, or exclusive fullscreen window).";
-        #[cfg(not(target_os = "windows"))]
-        let msg = "Captured frame is completely black (possible Xwayland or protected/DRM content restriction). On Wayland, run Frem natively without Xwayland and grant screen-sharing permission.";
-        return Err(msg.into());
+        return Err(CaptureError::ProtectedOrBlackFrame(
+            "X11 capture returned a completely black frame (possible XWayland isolation or DRM content)."
+                .to_string(),
+        ));
     }
+
     let (width, height) = raw_image.dimensions();
     Ok(RawCapturedFrame {
         raw_image,
@@ -126,12 +297,12 @@ pub fn frame_from_raw(raw: RawCapturedFrame) -> CapturedFrame {
 
 /// Captures the monitor under the cursor (falling back to primary or first available monitor).
 /// Handles negative monitor origins (monitors positioned left of or above primary).
-pub fn capture_screen() -> Result<CapturedFrame, Box<dyn Error>> {
+pub fn capture_screen() -> Result<CapturedFrame, CaptureError> {
     Ok(frame_from_raw(capture_raw_screen()?))
 }
 
 /// Detects an all-black frame (every pixel has R=0, G=0, B=0), which commonly
-/// indicates Xwayland capture failure or DRM/protected content on Wayland.
+/// indicates XWayland capture failure, GDI exclusive-fullscreen failure, or DRM/protected content.
 pub fn is_all_black_frame(img: &RgbaImage) -> bool {
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 {
@@ -165,5 +336,48 @@ mod tests {
         let mut almost_black = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 255]));
         almost_black.put_pixel(3, 2, Rgba([0, 1, 0, 255]));
         assert!(!is_all_black_frame(&almost_black));
+    }
+
+    #[test]
+    fn test_capture_error_classification() {
+        assert!(CaptureError::Canceled.is_canceled());
+        assert!(!CaptureError::Canceled.is_retryable());
+
+        let transient = CaptureError::Transient("busy".into());
+        assert!(!transient.is_canceled());
+        assert!(transient.is_retryable());
+
+        let denied = CaptureError::PermissionDenied("denied".into());
+        assert!(!denied.is_canceled());
+        assert!(!denied.is_retryable());
+
+        let black = CaptureError::ProtectedOrBlackFrame("drm".into());
+        assert!(!black.is_retryable());
+
+        let unavail = CaptureError::BackendUnavailable("none".into());
+        assert!(!unavail.is_retryable());
+    }
+
+    #[test]
+    fn test_crop_image_clamped() {
+        let mut img = RgbaImage::from_pixel(100, 80, Rgba([10, 20, 30, 255]));
+        img.put_pixel(50, 40, Rgba([200, 100, 50, 255]));
+
+        // Normal sub-region
+        let cropped = crop_image_clamped(&img, 40, 30, 30, 20).expect("valid crop");
+        assert_eq!(cropped.dimensions(), (30, 20));
+        assert_eq!(*cropped.get_pixel(10, 10), Rgba([200, 100, 50, 255]));
+
+        // Out-of-bounds clamping (e.g. fractional scaling rounding overflow)
+        let clamped = crop_image_clamped(&img, 80, 60, 50, 50).expect("clamped crop");
+        assert_eq!(clamped.dimensions(), (20, 20));
+
+        // Negative origin clamping
+        let neg = crop_image_clamped(&img, -10, -5, 30, 20).expect("neg clamped crop");
+        assert_eq!(neg.dimensions(), (20, 15));
+
+        // Completely out of bounds returns None
+        assert!(crop_image_clamped(&img, 200, 0, 20, 20).is_none());
+        assert!(crop_image_clamped(&img, 0, 0, 0, 20).is_none());
     }
 }

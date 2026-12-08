@@ -322,9 +322,11 @@ impl Drop for CaptureInProgressGuard {
     }
 }
 
-/// Captures raw RGBA screen bytes with retry + backoff (1 gentle retry on Wayland
-/// for transient GNOME portal busy/cancel races; 2 retries on X11/Windows).
-fn capture_raw_with_retry() -> Result<capture::RawCapturedFrame, String> {
+/// Captures raw RGBA screen bytes with retry + backoff ONLY for transient failures
+/// (1 gentle retry on Wayland for portal key-grab contention; 2 retries on X11/Windows
+/// for display mode switches or UAC transitions). Intentional user cancellations and
+/// hard permission errors abort immediately without retrying.
+fn capture_raw_with_retry() -> Result<capture::RawCapturedFrame, capture::CaptureError> {
     #[cfg(target_os = "linux")]
     let is_wayland = linux_desktop::is_wayland_session();
     #[cfg(not(target_os = "linux"))]
@@ -337,12 +339,17 @@ fn capture_raw_with_retry() -> Result<capture::RawCapturedFrame, String> {
         &[220]
     };
 
-    let mut last_err = String::new();
+    let mut last_err = capture::CaptureError::BackendUnavailable(
+        "Screen capture did not execute.".to_string(),
+    );
     for attempt in 0..=backoffs.len() {
         match capture::capture_raw_screen() {
             Ok(raw) => return Ok(raw),
             Err(e) => {
-                last_err = e.to_string();
+                if !e.is_retryable() {
+                    return Err(e);
+                }
+                last_err = e;
                 if let Some(&delay_ms) = backoffs.get(attempt) {
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 }
@@ -353,7 +360,7 @@ fn capture_raw_with_retry() -> Result<capture::RawCapturedFrame, String> {
 }
 
 /// Captures the screen with retry + backoff, returning a UI-ready `CapturedFrame`.
-fn capture_with_retry() -> Result<capture::CapturedFrame, String> {
+fn capture_with_retry() -> Result<capture::CapturedFrame, capture::CaptureError> {
     Ok(capture::frame_from_raw(capture_raw_with_retry()?))
 }
 
@@ -580,10 +587,11 @@ fn trigger_capture_async(
                         );
                     }
                     Err(e) => {
-                        show_error_dialog(
-                            "Frem — Capture Failed",
-                            &format!("Could not capture screen:\n{}", e),
-                        );
+                        if e.is_canceled() {
+                            eprintln!("Frem: Screen capture canceled by user.");
+                        } else {
+                            show_error_dialog("Frem — Capture Failed", &e.user_message());
+                        }
                     }
                 }
             });
@@ -615,10 +623,11 @@ fn perform_capture(
             true
         }
         Err(e) => {
-            show_error_dialog(
-                "Frem — Capture Failed",
-                &format!("Could not capture screen:\n{}", e),
-            );
+            if e.is_canceled() {
+                eprintln!("Frem: Screen capture canceled by user.");
+            } else {
+                show_error_dialog("Frem — Capture Failed", &e.user_message());
+            }
             false
         }
     }
@@ -672,10 +681,11 @@ fn perform_full_capture() {
             }
         }
         Err(e) => {
-            show_error_dialog(
-                "Frem — Full Capture Failed",
-                &format!("Could not capture screen:\n{}", e),
-            );
+            if e.is_canceled() {
+                eprintln!("Frem: Full screen capture canceled by user.");
+            } else {
+                show_error_dialog("Frem — Full Capture Failed", &e.user_message());
+            }
         }
     }
 }
