@@ -180,7 +180,7 @@ fn create_temp_file_in_dir(dir: &Path) -> Result<(PathBuf, fs::File), std::io::E
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = dir.join(format!(".localshot.tmp.{}.{}", pid, seq));
+        let tmp_path = dir.join(format!(".frem.tmp.{}.{}", pid, seq));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -256,8 +256,8 @@ pub fn save_image_unique_in_dir(
         base_path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("LocalShot"),
-        "LocalShot",
+            .unwrap_or("Frem"),
+        "Frem",
     );
     let ext = sanitize_filename_part(
         base_path
@@ -304,18 +304,18 @@ pub fn save_image_unique_in_dir(
     Ok(target)
 }
 
-/// Generates human-readable local-time filename: LocalShot_YYYY-MM-DD_HHMMSS.png
+/// Generates human-readable local-time filename: Frem_YYYY-MM-DD_HHMMSS.png
 pub fn default_filename() -> String {
     let now = chrono::Local::now();
-    format!("LocalShot_{}.png", now.format("%Y-%m-%d_%H%M%S"))
+    format!("Frem_{}.png", now.format("%Y-%m-%d_%H%M%S"))
 }
 
-/// Returns the default video save directory (`Videos/LocalShot` -> `Videos` -> `default_save_dir`).
+/// Returns the default video save directory (`Videos/Frem` -> `Videos` -> `default_save_dir`).
 pub fn default_video_save_dir() -> PathBuf {
     if let Some(videos) = dirs::video_dir() {
-        let localshot = videos.join("LocalShot");
-        if localshot.is_dir() || fs::create_dir_all(&localshot).is_ok() {
-            return localshot;
+        let frem = videos.join("Frem");
+        if frem.is_dir() || fs::create_dir_all(&frem).is_ok() {
+            return frem;
         }
         return videos;
     }
@@ -454,7 +454,7 @@ impl Default for UserConfig {
 pub fn user_config_path() -> Option<PathBuf> {
     dirs::config_dir()
         .or_else(dirs::data_local_dir)
-        .map(|p| p.join("localshot").join("config.json"))
+        .map(|p| p.join("frem").join("config.json"))
 }
 
 /// Parses a `UserConfig` from JSON, falling back to defaults for missing or invalid fields.
@@ -563,9 +563,9 @@ mod tests {
     #[test]
     fn test_default_filename_local_format() {
         let name = default_filename();
-        assert!(name.starts_with("LocalShot_"));
+        assert!(name.starts_with("Frem_"));
         assert!(name.ends_with(".png"));
-        assert_eq!(name.len(), "LocalShot_2026-11-22_234000.png".len());
+        assert_eq!(name.len(), "Frem_2026-11-22_234000.png".len());
     }
 
     #[test]
@@ -604,7 +604,7 @@ mod tests {
             .is_empty());
 
         let tmp_dir =
-            std::env::temp_dir().join(format!("localshot_cfg_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("frem_cfg_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         let p1 = save_image_unique_in_dir(&img, &tmp_dir, "shot.png").unwrap();
         let p2 = save_image_unique_in_dir(&img, &tmp_dir, "shot.png").unwrap();

@@ -1,0 +1,21 @@
+[Desktop Entry]
+Name=Frem
+GenericName=Screen Capture & Recorder
+Comment=Fast, offline-first screenshot and screen recording tool
+Exec=frem --area
+Icon=frem
+Terminal=false
+Type=Application
+Categories=Utility;AudioVideo;Recorder;
+Keywords=screenshot;capture;record;screen;snip;frem;video;mp4;
+StartupNotify=false
+StartupWMClass=frem
+Actions=Area;Full;
+
+[Desktop Action Area]
+Name=Capture Area
+Exec=frem --area
+
+[Desktop Action Full]
+Name=Capture Full Screen
+Exec=frem --full

@@ -1,16 +1,16 @@
-use localshot::config::sanitize_filename_part;
-use localshot::coord::{
+use frem::config::sanitize_filename_part;
+use frem::coord::{
     logical_to_physical_point, logical_to_physical_round, physical_to_logical,
     physical_to_logical_rect,
 };
-use localshot::daemon::{parse_ipc_command, tray_tooltip_for_hotkeys, IpcCommand};
-use localshot::interaction::{
+use frem::daemon::{parse_ipc_command, tray_tooltip_for_hotkeys, IpcCommand};
+use frem::interaction::{
     apply_move, apply_resize, calculate_toolbar_positions, clamp_point_to_selection,
     constrain_line_shift, constrain_rect_shift, hit_test_handle, hit_test_selection,
     normalize_rect, Handle, RectF, SelectionMachine, MIN_SELECTION_SIZE,
 };
-use localshot::state::SelectionRect;
-use localshot::updater::{
+use frem::state::SelectionRect;
+use frem::updater::{
     expected_installer_asset_name, format_changelog, is_newer_version, is_updater_disabled_with,
     parse_version, select_release_assets, validate_download_url,
 };
@@ -152,24 +152,24 @@ fn headless_updater_version_and_asset_logic() {
 
     assert_eq!(
         expected_installer_asset_name("v0.1.6"),
-        Some("LocalShot-Setup-0.1.6-x64.exe".to_string())
+        Some("Frem-Setup-0.1.6-x64.exe".to_string())
     );
 
     let assets = vec![
         json!({
-            "name": "LocalShot-Setup-0.1.6-x64.exe",
-            "browser_download_url": "https://github.com/abdurashid-juraev/Localshot/releases/download/v0.1.6/LocalShot-Setup-0.1.6-x64.exe"
+            "name": "Frem-Setup-0.1.6-x64.exe",
+            "browser_download_url": "https://github.com/abdurashid-juraev/frem/releases/download/v0.1.6/Frem-Setup-0.1.6-x64.exe"
         }),
         json!({
-            "name": "LocalShot-Setup-0.1.6-x64.exe.minisig",
-            "browser_download_url": "https://github.com/abdurashid-juraev/Localshot/releases/download/v0.1.6/LocalShot-Setup-0.1.6-x64.exe.minisig"
+            "name": "Frem-Setup-0.1.6-x64.exe.minisig",
+            "browser_download_url": "https://github.com/abdurashid-juraev/frem/releases/download/v0.1.6/Frem-Setup-0.1.6-x64.exe.minisig"
         }),
     ];
     let selected = select_release_assets(&assets, "v0.1.6");
     assert!(selected.is_some());
 
     assert!(validate_download_url(
-        "https://github.com/abdurashid-juraev/Localshot/releases/download/v0.1.6/LocalShot-Setup-0.1.6-x64.exe",
+        "https://github.com/abdurashid-juraev/frem/releases/download/v0.1.6/Frem-Setup-0.1.6-x64.exe",
         &["github.com"]
     )
     .is_ok());
@@ -177,17 +177,17 @@ fn headless_updater_version_and_asset_logic() {
     assert!(validate_download_url("https://evil.example/file.exe", &["github.com"]).is_err());
 
     assert!(is_updater_disabled_with(
-        Some(Path::new("/usr/bin/localshot")),
+        Some(Path::new("/usr/bin/frem")),
         None,
         None
     ));
     assert!(is_updater_disabled_with(
-        Some(Path::new("/home/user/localshot")),
-        Some("/tmp/LocalShot.AppImage"),
+        Some(Path::new("/home/user/frem")),
+        Some("/tmp/Frem.AppImage"),
         None
     ));
     assert!(!is_updater_disabled_with(
-        Some(Path::new("/usr/bin/localshot")),
+        Some(Path::new("/usr/bin/frem")),
         None,
         Some("1")
     ));
@@ -227,9 +227,9 @@ fn headless_daemon_ipc_command_and_tooltip_logic() {
 #[test]
 fn headless_config_filename_sanitization() {
     assert_eq!(
-        sanitize_filename_part("..//bad:name*?.png", "LocalShot"),
+        sanitize_filename_part("..//bad:name*?.png", "Frem"),
         "badname.png"
     );
-    assert_eq!(sanitize_filename_part("...   ", "LocalShot"), "LocalShot");
-    assert_eq!(sanitize_filename_part("shot_01", "LocalShot"), "shot_01");
+    assert_eq!(sanitize_filename_part("...   ", "Frem"), "Frem");
+    assert_eq!(sanitize_filename_part("shot_01", "Frem"), "shot_01");
 }

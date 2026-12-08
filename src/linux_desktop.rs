@@ -49,23 +49,23 @@ pub fn wayland_shortcuts_help_text() -> &'static str {
     "Wayland does not allow apps to register global hotkeys directly.\n\
     Bind your PrintScreen key in your compositor/desktop settings:\n\n\
     • GNOME (run in terminal):\n\
-      gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings \"['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/localshot/']\"\n\
-      gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/localshot/ name 'LocalShot Area'\n\
-      gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/localshot/ command 'localshot --area'\n\
-      gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/localshot/ binding 'Print'\n\n\
+      gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings \"['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frem/']\"\n\
+      gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frem/ name 'Frem Area'\n\
+      gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frem/ command 'frem --area'\n\
+      gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frem/ binding 'Print'\n\n\
     • KDE Plasma:\n\
-      System Settings -> Keyboard -> Shortcuts -> Add New -> Command -> `localshot --area` (Print) / `localshot --full` (Shift+Print)\n\
-      (Or use the LocalShot .desktop actions in the launcher.)\n\n\
+      System Settings -> Keyboard -> Shortcuts -> Add New -> Command -> `frem --area` (Print) / `frem --full` (Shift+Print)\n\
+      (Or use the Frem .desktop actions in the launcher.)\n\n\
     • Sway (~/.config/sway/config):\n\
-      bindsym Print exec localshot --area\n\
-      bindsym Shift+Print exec localshot --full\n\n\
+      bindsym Print exec frem --area\n\
+      bindsym Shift+Print exec frem --full\n\n\
     • Hyprland (~/.config/hypr/hyprland.conf):\n\
-      bind = , Print, exec, localshot --area\n\
-      bind = SHIFT, Print, exec, localshot --full"
+      bind = , Print, exec, frem --area\n\
+      bind = SHIFT, Print, exec, frem --full"
 }
 
 pub fn wayland_help_flag_path_from(base_dir: Option<&Path>) -> Option<PathBuf> {
-    base_dir.map(|d| d.join("localshot").join("wayland_help_shown"))
+    base_dir.map(|d| d.join("frem").join("wayland_help_shown"))
 }
 
 pub fn should_show_wayland_help_once_at(flag_path: &Path) -> bool {
@@ -82,7 +82,7 @@ pub fn mark_wayland_help_shown_at(flag_path: &Path) {
 #[cfg(target_os = "linux")]
 pub fn show_wayland_help_dialog() {
     rfd::MessageDialog::new()
-        .set_title("LocalShot — Wayland Shortcuts Setup")
+        .set_title("Frem — Wayland Shortcuts Setup")
         .set_description(wayland_shortcuts_help_text())
         .set_buttons(rfd::MessageButtons::Ok)
         .set_level(rfd::MessageLevel::Info)
@@ -107,7 +107,7 @@ pub fn maybe_show_wayland_help_once() {
 }
 
 /// Applies X11 EWMH hints (`_NET_WM_STATE_ABOVE`, `_NET_WM_STATE_SKIP_TASKBAR`,
-/// `_NET_WM_STATE_SKIP_PAGER`) and `WM_CLASS = localshot-overlay` to the overlay window.
+/// `_NET_WM_STATE_SKIP_PAGER`) and `WM_CLASS = frem-overlay` to the overlay window.
 #[cfg(target_os = "linux")]
 pub fn setup_x11_overlay_window() {
     use xcb::x;
@@ -150,8 +150,8 @@ pub fn setup_x11_overlay_window() {
         return;
     };
 
-    // Set WM_CLASS = "localshot-overlay\0localshot-overlay\0"
-    let wm_class_bytes = b"localshot-overlay\0localshot-overlay\0";
+    // Set WM_CLASS = "frem-overlay\0frem-overlay\0"
+    let wm_class_bytes = b"frem-overlay\0frem-overlay\0";
     let _ = conn.send_request(&x::ChangeProperty {
         mode: x::PropMode::Replace,
         window: win,
@@ -426,7 +426,7 @@ fn apply_x11_overlay_shape_rects(rects: &[(i32, i32, u32, u32)]) -> bool {
 #[allow(dead_code)]
 pub fn try_register_portal_shortcuts() {
     // UNVERIFIED API: ashpd is optional and not fetched in offline sandbox
-    eprintln!("LocalShot: portal-shortcuts feature enabled; XDG GlobalShortcuts portal requested.");
+    eprintln!("Frem: portal-shortcuts feature enabled; XDG GlobalShortcuts portal requested.");
     let _ = std::any::type_name::<ashpd::desktop::global_shortcuts::GlobalShortcuts<'static>>();
     // UNVERIFIED API
 }
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn test_wayland_help_flag_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("localshot-wl-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frem-wl-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let flag = wayland_help_flag_path_from(Some(&dir)).expect("flag path");
         assert!(should_show_wayland_help_once_at(&flag));
@@ -485,7 +485,7 @@ mod tests {
         assert!(text.contains("KDE Plasma"));
         assert!(text.contains("Sway"));
         assert!(text.contains("Hyprland"));
-        assert!(text.contains("localshot --area"));
+        assert!(text.contains("frem --area"));
     }
 
     #[test]

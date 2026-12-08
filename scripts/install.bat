@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-echo [LocalShot] Windows Installer ishga tushmoqda...
+echo [Frem] Windows Installer ishga tushmoqda...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1"
 
 if %ERRORLEVEL% NEQ 0 (

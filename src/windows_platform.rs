@@ -2,7 +2,7 @@
 //! DLL search-order hardening, Named Pipe SID/SDDL security, High-Resolution Waitable Timer,
 //! safe ShellExecuteW URL launching, and zero-overhead native Tray Balloon notifications).
 
-/// Builds a restrictive Windows SDDL string for the LocalShot IPC Named Pipe:
+/// Builds a restrictive Windows SDDL string for the Frem IPC Named Pipe:
 /// - `D:P`: Protected DACL (blocks inherited permissive ACEs).
 /// - `(A;;GA;;;{user_sid})`: Grants Generic All strictly to the current user's SID.
 /// - `S:(ML;;NW;;;ME)`: Mandatory Integrity Label requiring Medium Integrity or higher
@@ -281,7 +281,7 @@ mod win_impl {
         let title = title.to_string();
         let message = message.to_string();
         std::thread::spawn(move || {
-            let class_name = encode_wide_null("LocalShotNotifyBalloonWnd");
+            let class_name = encode_wide_null("FremNotifyBalloonWnd");
             unsafe {
                 let wc = WNDCLASSW {
                     style: 0,
@@ -600,10 +600,10 @@ mod win_impl {
 
             let (tx, rx) = std::sync::mpsc::sync_channel::<Option<usize>>(1);
             let thread = std::thread::Builder::new()
-                .name("localshot-win-curtain".into())
+                .name("frem-win-curtain".into())
                 .spawn(move || {
-                    let strip_class = encode_wide_null("LocalShotRecordingCurtainStrip");
-                    let ctrl_class = encode_wide_null("LocalShotRecordingCurtainCtrl");
+                    let strip_class = encode_wide_null("FremRecordingCurtainStrip");
+                    let ctrl_class = encode_wide_null("FremRecordingCurtainCtrl");
 
                     unsafe {
                         let strip_wc = WNDCLASSW {
@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn test_is_safe_browser_url() {
         assert!(is_safe_browser_url(
-            "https://github.com/abdurashid-juraev/Localshot/releases/tag/v0.1.9"
+            "https://github.com/abdurashid-juraev/frem/releases/tag/v0.1.9"
         ));
         assert!(!is_safe_browser_url("http://github.com/test"));
         assert!(!is_safe_browser_url("https://github.com/a & calc.exe"));

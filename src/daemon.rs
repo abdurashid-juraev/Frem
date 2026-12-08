@@ -158,7 +158,7 @@ fn invoke_guarded(cb: Option<DaemonCallback>) {
             } else {
                 "unknown panic payload"
             };
-            eprintln!("LocalShot: Recovered from callback panic: {}", msg);
+            eprintln!("Frem: Recovered from callback panic: {}", msg);
         }
     }
 }
@@ -333,7 +333,7 @@ pub fn default_ipc_endpoint() -> IpcEndpoint {
     {
         let (identity, _sid, session_id) = windows_user_identity_and_session();
         IpcEndpoint {
-            raw: format!(r"\\.\pipe\localshot-{}-{}", identity, session_id),
+            raw: format!(r"\\.\pipe\frem-{}-{}", identity, session_id),
             unix_path: None,
             verify_tmp_owner: false,
         }
@@ -344,7 +344,7 @@ pub fn default_ipc_endpoint() -> IpcEndpoint {
         if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
             let trimmed = runtime_dir.trim();
             if !trimmed.is_empty() {
-                let path = PathBuf::from(trimmed).join("localshot.sock");
+                let path = PathBuf::from(trimmed).join("frem.sock");
                 return IpcEndpoint {
                     raw: path.to_string_lossy().into_owned(),
                     unix_path: Some(path),
@@ -353,7 +353,7 @@ pub fn default_ipc_endpoint() -> IpcEndpoint {
             }
         }
         let uid = current_uid();
-        let path = PathBuf::from(format!("/tmp/localshot-{}.sock", uid));
+        let path = PathBuf::from(format!("/tmp/frem-{}.sock", uid));
         IpcEndpoint {
             raw: path.to_string_lossy().into_owned(),
             unix_path: Some(path),
@@ -508,7 +508,7 @@ where
     }
 
     let handle = std::thread::Builder::new()
-        .name("localshot-ipc".into())
+        .name("frem-ipc".into())
         .spawn(move || {
             for conn in listener.incoming() {
                 match conn {
@@ -570,8 +570,8 @@ pub fn generate_tray_icon_rgba(size: u32, light_taskbar: bool) -> Vec<u8> {
             let dy = ny - 0.5;
             let dist = (dx * dx + dy * dy).sqrt();
 
-            let margin = 0.08;
-            let radius = 0.14;
+            let margin = 0.06;
+            let radius = 0.22;
             let in_box =
                 (margin..=(1.0 - margin)).contains(&nx) && (margin..=(1.0 - margin)).contains(&ny);
 
@@ -580,50 +580,67 @@ pub fn generate_tray_icon_rgba(size: u32, light_taskbar: bool) -> Vec<u8> {
             let corner_dist = ((nx - cx).powi(2) + (ny - cy).powi(2)).sqrt();
 
             if in_box && corner_dist <= radius {
-                let border = corner_dist > radius - 0.06
-                    || nx < margin + 0.05
-                    || nx > 1.0 - margin - 0.05
-                    || ny < margin + 0.05
-                    || ny > 1.0 - margin - 0.05;
+                let border = corner_dist > radius - 0.055
+                    || nx < margin + 0.045
+                    || nx > 1.0 - margin - 0.045
+                    || ny < margin + 0.045
+                    || ny > 1.0 - margin - 0.045;
 
-                if light_taskbar {
-                    if border {
+                // Obsidian squircle base
+                if border {
+                    if light_taskbar {
                         rgba[idx] = 15;
                         rgba[idx + 1] = 23;
                         rgba[idx + 2] = 42;
-                        rgba[idx + 3] = 255;
                     } else {
-                        let t = (nx + ny) * 0.5;
-                        rgba[idx] = (55.0 * (1.0 - t) + 190.0 * t) as u8;
-                        rgba[idx + 1] = (48.0 * (1.0 - t) + 24.0 * t) as u8;
-                        rgba[idx + 2] = (163.0 * (1.0 - t) + 93.0 * t) as u8;
-                        rgba[idx + 3] = 255;
+                        rgba[idx] = 59;
+                        rgba[idx + 1] = 66;
+                        rgba[idx + 2] = 84;
                     }
+                    rgba[idx + 3] = 255;
                 } else {
                     let t = (nx + ny) * 0.5;
-                    rgba[idx] = (79.0 * (1.0 - t) + 219.0 * t) as u8;
-                    rgba[idx + 1] = (70.0 * (1.0 - t) + 39.0 * t) as u8;
-                    rgba[idx + 2] = (229.0 * (1.0 - t) + 119.0 * t) as u8;
+                    let (r0, g0, b0) = if light_taskbar {
+                        (30.0, 35.0, 46.0)
+                    } else {
+                        (25.0, 29.0, 38.0)
+                    };
+                    let (r1, g1, b1) = (11.0, 13.0, 17.0);
+                    rgba[idx] = (r0 * (1.0 - t) + r1 * t) as u8;
+                    rgba[idx + 1] = (g0 * (1.0 - t) + g1 * t) as u8;
+                    rgba[idx + 2] = (b0 * (1.0 - t) + b1 * t) as u8;
                     rgba[idx + 3] = 255;
                 }
 
-                if dist <= 0.28 {
-                    rgba[idx] = 56;
-                    rgba[idx + 1] = 189;
-                    rgba[idx + 2] = 248;
+                // 4 crisp white viewfinder corners
+                let ax = dx.abs();
+                let ay = dy.abs();
+                let frame_outer = 0.30;
+                let frame_thick = 0.085;
+                let frame_inner = frame_outer - frame_thick;
+                let arm_gap = 0.10;
+                let on_h_arm =
+                    ay >= frame_inner && ay <= frame_outer && ax >= arm_gap && ax <= frame_outer;
+                let on_v_arm =
+                    ax >= frame_inner && ax <= frame_outer && ay >= arm_gap && ay <= frame_outer;
+                if on_h_arm || on_v_arm {
+                    rgba[idx] = 248;
+                    rgba[idx + 1] = 250;
+                    rgba[idx + 2] = 252;
                     rgba[idx + 3] = 255;
                 }
-                if dist <= 0.17 {
-                    rgba[idx] = 15;
-                    rgba[idx + 1] = 23;
-                    rgba[idx + 2] = 42;
-                    rgba[idx + 3] = 255;
-                }
-                let glint = ((nx - 0.42).powi(2) + (ny - 0.42).powi(2)).sqrt();
-                if glint <= 0.055 {
-                    rgba[idx] = 255;
-                    rgba[idx + 1] = 255;
-                    rgba[idx + 2] = 255;
+
+                // Center Coral-Red (#F43F5E / #E11D48) capture / REC dot
+                if dist <= 0.145 {
+                    if light_taskbar {
+                        rgba[idx] = 225;
+                        rgba[idx + 1] = 29;
+                        rgba[idx + 2] = 72;
+                    } else {
+                        rgba[idx] = 244;
+                        rgba[idx + 1] = 63;
+                        rgba[idx + 2] = 94;
+                    }
                     rgba[idx + 3] = 255;
                 }
             }
@@ -651,11 +668,11 @@ pub fn format_autostart_command(exe_path: &Path) -> String {
 #[allow(dead_code)]
 pub fn tray_tooltip_for_hotkeys(prtscn_ok: bool, ctrl_alt_s_ok: bool) -> &'static str {
     if prtscn_ok {
-        "LocalShot (PrtScn)"
+        "Frem (PrtScn)"
     } else if ctrl_alt_s_ok {
-        "LocalShot (Ctrl+Alt+S)"
+        "Frem (Ctrl+Alt+S)"
     } else {
-        "LocalShot (Tray)"
+        "Frem (Tray)"
     }
 }
 
@@ -674,7 +691,7 @@ mod windows_impl {
     use winreg::RegKey;
 
     const AUTOSTART_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const AUTOSTART_VALUE_NAME: &str = "LocalShot";
+    const AUTOSTART_VALUE_NAME: &str = "Frem";
     const PERSONALIZE_SUBKEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 
@@ -785,7 +802,7 @@ mod windows_impl {
             std::thread::sleep(Duration::from_millis(500));
             let _ = slint::invoke_from_event_loop(|| {
                 rfd::MessageDialog::new()
-                    .set_title("LocalShot - PrintScreen Hotkey In Use")
+                    .set_title("Frem - PrintScreen Hotkey In Use")
                     .set_description(
                         "PrintScreen is already registered by another app (such as Windows Snipping Tool or Lightshot).\n\n\
                         Ctrl+Alt+S remains active for taking screenshots.\n\n\
@@ -821,20 +838,20 @@ mod windows_impl {
             if manager.register(ctrl_alt_r).is_ok() {
                 record_hotkey_id = Some(ctrl_alt_r.id());
             } else {
-                eprintln!("LocalShot: Failed to register Ctrl+Alt+R hotkey.");
+                eprintln!("Frem: Failed to register Ctrl+Alt+R hotkey.");
             }
             if manager.register(ctrl_alt_p).is_ok() {
                 pause_hotkey_id = Some(ctrl_alt_p.id());
             } else {
-                eprintln!("LocalShot: Failed to register Ctrl+Alt+P hotkey.");
+                eprintln!("Frem: Failed to register Ctrl+Alt+P hotkey.");
             }
             if !prtscn_ok {
                 eprintln!(
-                    "LocalShot: PrintScreen hotkey is already in use; keeping Ctrl+Alt+S active."
+                    "Frem: PrintScreen hotkey is already in use; keeping Ctrl+Alt+S active."
                 );
             }
             if !ctrl_alt_s_ok {
-                eprintln!("LocalShot: Failed to register Ctrl+Alt+S hotkey.");
+                eprintln!("Frem: Failed to register Ctrl+Alt+S hotkey.");
             }
             Some(manager)
         } else {
@@ -911,7 +928,7 @@ mod windows_impl {
             None,
         );
         let update_i = MenuItem::new("Check for Updates...", true, None);
-        let quit_i = MenuItem::new("Quit LocalShot", true, None);
+        let quit_i = MenuItem::new("Quit Frem", true, None);
         let _ = tray_menu.append_items(&[
             &rec_pause_i,
             &rec_stop_i,
@@ -1032,7 +1049,7 @@ mod windows_impl {
                     let prev = autostart_state.load(Ordering::SeqCst);
                     let want_enabled = !prev;
                     let checked = if let Err(e) = set_autostart_enabled(want_enabled) {
-                        eprintln!("LocalShot: Failed to update Windows autostart: {}", e);
+                        eprintln!("Frem: Failed to update Windows autostart: {}", e);
                         prev
                     } else {
                         autostart_state.store(want_enabled, Ordering::SeqCst);
@@ -1128,7 +1145,7 @@ mod linux_impl {
         let (tx, rx) = mpsc::channel::<TrayAction>();
 
         let _ = std::thread::Builder::new()
-            .name("localshot-tray-dispatch".into())
+            .name("frem-tray-dispatch".into())
             .spawn(move || {
                 while let Ok(action) = rx.recv() {
                     match action {
@@ -1181,11 +1198,11 @@ mod linux_impl {
             });
 
         let _ = std::thread::Builder::new()
-            .name("localshot-gtk-tray".into())
+            .name("frem-gtk-tray".into())
             .spawn(move || {
                 if let Err(e) = gtk::init() {
                     eprintln!(
-                        "LocalShot: GTK initialization failed ({}); continuing without tray icon.",
+                        "Frem: GTK initialization failed ({}); continuing without tray icon.",
                         e
                     );
                     return;
@@ -1224,7 +1241,7 @@ mod linux_impl {
                 } else {
                     None
                 };
-                let quit_i = MenuItem::new("Quit LocalShot", true, None);
+                let quit_i = MenuItem::new("Quit Frem", true, None);
 
                 let _ = tray_menu.append(&rec_pause_i);
                 let _ = tray_menu.append(&rec_stop_i);
@@ -1302,7 +1319,7 @@ mod linux_impl {
 
                 let mut builder = TrayIconBuilder::new()
                     .with_menu(Box::new(tray_menu))
-                    .with_tooltip("LocalShot (PrtScn)");
+                    .with_tooltip("Frem (PrtScn)");
                 if let Some(icon) = generate_tray_icon() {
                     builder = builder.with_icon(icon);
                 }
@@ -1313,7 +1330,7 @@ mod linux_impl {
                     }
                     Err(e) => {
                         eprintln!(
-                            "LocalShot: Tray icon unavailable ({}); continuing without tray.",
+                            "Frem: Tray icon unavailable ({}); continuing without tray.",
                             e
                         );
                     }
@@ -1343,17 +1360,17 @@ mod linux_impl {
                     let record_id = ctrl_alt_r.id();
 
                     if let Err(e) = manager.register(prtscn) {
-                        eprintln!("LocalShot: Failed to register PrintScreen hotkey: {}", e);
+                        eprintln!("Frem: Failed to register PrintScreen hotkey: {}", e);
                     }
                     if let Err(e) = manager.register(ctrl_alt_s) {
-                        eprintln!("LocalShot: Failed to register Ctrl+Alt+S hotkey: {}", e);
+                        eprintln!("Frem: Failed to register Ctrl+Alt+S hotkey: {}", e);
                     }
                     if let Err(e) = manager.register(ctrl_alt_r) {
-                        eprintln!("LocalShot: Failed to register Ctrl+Alt+R hotkey: {}", e);
+                        eprintln!("Frem: Failed to register Ctrl+Alt+R hotkey: {}", e);
                     }
                     if let Err(e) = manager.register(shift_prtscn) {
                         eprintln!(
-                            "LocalShot: Failed to register Shift+PrintScreen hotkey: {}",
+                            "Frem: Failed to register Shift+PrintScreen hotkey: {}",
                             e
                         );
                     }
@@ -1375,7 +1392,7 @@ mod linux_impl {
                 }
                 Err(e) => {
                     eprintln!(
-                        "LocalShot: X11 global hotkeys unavailable ({}); use CLI or tray.",
+                        "Frem: X11 global hotkeys unavailable ({}); use CLI or tray.",
                         e
                     );
                     None
@@ -1423,14 +1440,14 @@ mod tests {
         #[cfg(target_os = "windows")]
         {
             IpcEndpoint {
-                raw: format!(r"\\.\pipe\localshot-test-{}-{}", tag, pid),
+                raw: format!(r"\\.\pipe\frem-test-{}-{}", tag, pid),
                 unix_path: None,
                 verify_tmp_owner: false,
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let path = std::env::temp_dir().join(format!("localshot_test_{}_{}.sock", tag, pid));
+            let path = std::env::temp_dir().join(format!("frem_test_{}_{}.sock", tag, pid));
             IpcEndpoint {
                 raw: path.to_string_lossy().into_owned(),
                 unix_path: Some(path),
@@ -1574,14 +1591,14 @@ mod tests {
     #[test]
     fn test_autostart_command_and_hotkey_tooltip() {
         assert_eq!(
-            format_autostart_command(Path::new(r"C:\Program Files\LocalShot\localshot.exe")),
-            "\"C:\\Program Files\\LocalShot\\localshot.exe\" --daemon"
+            format_autostart_command(Path::new(r"C:\Program Files\Frem\frem.exe")),
+            "\"C:\\Program Files\\Frem\\frem.exe\" --daemon"
         );
-        assert_eq!(tray_tooltip_for_hotkeys(true, true), "LocalShot (PrtScn)");
+        assert_eq!(tray_tooltip_for_hotkeys(true, true), "Frem (PrtScn)");
         assert_eq!(
             tray_tooltip_for_hotkeys(false, true),
-            "LocalShot (Ctrl+Alt+S)"
+            "Frem (Ctrl+Alt+S)"
         );
-        assert_eq!(tray_tooltip_for_hotkeys(false, false), "LocalShot (Tray)");
+        assert_eq!(tray_tooltip_for_hotkeys(false, false), "Frem (Tray)");
     }
 }

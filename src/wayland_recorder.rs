@@ -139,7 +139,7 @@ impl WaylandPipeWireCapturer {
         let pw_fd = portal.pw_fd;
 
         let pw_thread = thread::Builder::new()
-            .name("localshot-pipewire".into())
+            .name("frem-pipewire".into())
             .spawn(move || {
                 run_pipewire_loop(pw_fd, node_id, quit_rx, slot_worker);
             })
@@ -162,7 +162,7 @@ impl WaylandPipeWireCapturer {
                 let _ = pw_thread.join();
                 let session = portal._session;
                 let _ = thread::Builder::new()
-                    .name("localshot-portal-close".into())
+                    .name("frem-portal-close".into())
                     .spawn(move || {
                         let _ = futures_executor::block_on(session.close());
                     });
@@ -176,7 +176,7 @@ impl WaylandPipeWireCapturer {
                 let _ = pw_thread.join();
                 let session = portal._session;
                 let _ = thread::Builder::new()
-                    .name("localshot-portal-close".into())
+                    .name("frem-portal-close".into())
                     .spawn(move || {
                         let _ = futures_executor::block_on(session.close());
                     });
@@ -217,7 +217,7 @@ impl Drop for WaylandPipeWireCapturer {
         // daemon can never hang recording finalization or leak the finalize thread.
         if let Some(session) = self.portal_session.take() {
             let _ = thread::Builder::new()
-                .name("localshot-portal-close".into())
+                .name("frem-portal-close".into())
                 .spawn(move || {
                     let _ = futures_executor::block_on(session.close());
                 });
@@ -425,7 +425,7 @@ fn run_pipewire_loop(
         stream_props.insert("node.target", fallback_node.as_str());
     }
 
-    let stream = match pw::stream::StreamBox::new(&core, "localshot-screen-capture", stream_props) {
+    let stream = match pw::stream::StreamBox::new(&core, "frem-screen-capture", stream_props) {
         Ok(s) => s,
         Err(e) => {
             set_fatal(&slot, format!("PipeWire Stream creation failed: {}", e));

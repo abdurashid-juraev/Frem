@@ -1687,6 +1687,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "frem"
+version = "0.2.0"
+dependencies = [
+ "ab_glyph",
+ "arboard",
+ "ashpd",
+ "chrono",
+ "dirs 6.0.0",
+ "fontdb",
+ "futures-executor",
+ "global-hotkey",
+ "gtk",
+ "image",
+ "interprocess",
+ "minisign-verify",
+ "muda 0.20.0",
+ "openh264",
+ "parking_lot",
+ "pipewire",
+ "raw-window-handle",
+ "rfd",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "tiny-skia 0.12.0",
+ "tray-icon",
+ "ureq",
+ "wayland-client",
+ "wayland-protocols-wlr",
+ "widestring",
+ "windows 0.58.0",
+ "windows-sys 0.59.0",
+ "winreg",
+ "winres",
+ "xcap",
+ "xcb",
+ "zeroize",
+]
+
+[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3291,46 +3331,6 @@ name = "litrs"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
-
-[[package]]
-name = "localshot"
-version = "0.1.9"
-dependencies = [
- "ab_glyph",
- "arboard",
- "ashpd",
- "chrono",
- "dirs 6.0.0",
- "fontdb",
- "futures-executor",
- "global-hotkey",
- "gtk",
- "image",
- "interprocess",
- "minisign-verify",
- "muda 0.20.0",
- "openh264",
- "parking_lot",
- "pipewire",
- "raw-window-handle",
- "rfd",
- "serde_json",
- "slint",
- "slint-build",
- "tiny-skia 0.12.0",
- "tray-icon",
- "ureq",
- "wayland-client",
- "wayland-protocols-wlr",
- "widestring",
- "windows 0.58.0",
- "windows-sys 0.59.0",
- "winreg",
- "winres",
- "xcap",
- "xcb",
- "zeroize",
-]
 
 [[package]]
 name = "lock_api"

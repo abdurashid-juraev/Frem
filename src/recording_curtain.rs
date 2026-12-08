@@ -267,7 +267,7 @@ fn measure_text_width(text: &str, px_size: f32) -> f32 {
     w
 }
 
-/// Renders the sleek `316×46` LocalShot recording control bar into a premultiplied BGRA8888
+/// Renders the sleek `316×46` Frem recording control bar into a premultiplied BGRA8888
 /// pixel buffer (`BAR_WIDTH * BAR_HEIGHT * 4` bytes) suitable for both Wayland `WL_SHM`
 /// (`ARGB8888`) and X11/XWayland 32-bit `ZPixmap`.
 pub fn render_recording_bar_bgra(
@@ -875,7 +875,7 @@ mod linux_wl {
             let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
 
             let thread = std::thread::Builder::new()
-                .name("localshot-wl-curtain".into())
+                .name("frem-wl-curtain".into())
                 .spawn(move || {
                     run_layer_shell_thread(geom, dim_outside, fps, callbacks, shared_bg, quit_bg, tx);
                 })
@@ -932,7 +932,7 @@ mod linux_wl {
             }
             for _ in 0..16 {
                 let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
-                let path = dir.join(format!("localshot_wl_shm_{}_{}", pid, seq));
+                let path = dir.join(format!("frem_wl_shm_{}_{}", pid, seq));
                 if let Ok(file) = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -1517,7 +1517,7 @@ mod linux_wl {
             &curtain_surf,
             None,
             zwlr_layer_shell_v1::Layer::Top,
-            "localshot-recording-curtain".to_string(),
+            "frem-recording-curtain".to_string(),
             &qh,
             0u8,
         );
@@ -1597,7 +1597,7 @@ mod linux_wl {
             &bar_surf,
             None,
             zwlr_layer_shell_v1::Layer::Overlay,
-            "localshot-recording-bar".to_string(),
+            "frem-recording-bar".to_string(),
             &qh,
             1u8,
         );
@@ -1762,7 +1762,7 @@ mod linux_x11 {
             let (tx, rx) = std::sync::mpsc::sync_channel::<Option<(u32, u32, bool)>>(1);
 
             let thread = std::thread::Builder::new()
-                .name("localshot-x11-curtain".into())
+                .name("frem-x11-curtain".into())
                 .spawn(move || {
                     run_x11_curtain_thread(
                         geom,
@@ -2282,7 +2282,7 @@ mod linux_x11 {
             }
         }
 
-        let Some(wakeup_atom) = intern_atom(&conn, b"LOCALSHOT_CURTAIN_WAKE") else {
+        let Some(wakeup_atom) = intern_atom(&conn, b"FREM_CURTAIN_WAKE") else {
             let _ = ready_tx.send(None);
             return;
         };

@@ -1,4 +1,4 @@
-# LocalShot Release Checklist
+# Frem Release Checklist
 
 Use this checklist before tagging any `vX.Y.Z` release.
 
@@ -19,9 +19,9 @@ Use this checklist before tagging any `vX.Y.Z` release.
 - [ ] GitHub Secrets `MINISIGN_KEY` and `MINISIGN_PASSWORD` configured
 - [ ] `PERF.md` updated with measured idle RSS and capture-to-visible latency from `scripts/bench.sh` / `scripts/bench.ps1`
 - [ ] Release tag `vX.Y.Z` produces:
-  - `LocalShot-Setup-X.Y.Z-x64.exe` (+ `.minisig`)
-  - `localshot-windows-x86_64.zip` (+ `.minisig`)
-  - `localshot-linux-x86_64.tar.gz` (+ `.minisig`)
+  - `Frem-Setup-X.Y.Z-x64.exe` (+ `.minisig`)
+  - `frem-windows-x86_64.zip` (+ `.minisig`)
+  - `frem-linux-x86_64.tar.gz` (+ `.minisig`)
   - `SHA256SUMS` (+ `.minisig`)
 
 ## 3. Manual QA Matrix (All Platforms)

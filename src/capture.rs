@@ -94,7 +94,7 @@ pub fn capture_raw_screen() -> Result<RawCapturedFrame, Box<dyn Error>> {
         #[cfg(target_os = "windows")]
         let msg = "Captured frame is completely black (possible DRM/protected content, UAC secure desktop, or exclusive fullscreen window).";
         #[cfg(not(target_os = "windows"))]
-        let msg = "Captured frame is completely black (possible Xwayland or protected/DRM content restriction). On Wayland, run LocalShot natively without Xwayland and grant screen-sharing permission.";
+        let msg = "Captured frame is completely black (possible Xwayland or protected/DRM content restriction). On Wayland, run Frem natively without Xwayland and grant screen-sharing permission.";
         return Err(msg.into());
     }
     let (width, height) = raw_image.dimensions();

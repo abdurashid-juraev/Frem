@@ -1,5 +1,5 @@
 param(
-    [string]$Binary = ".\target\release\localshot.exe"
+    [string]$Binary = ".\target\release\frem.exe"
 )
 
 if (-not (Test-Path $Binary)) {
@@ -7,10 +7,10 @@ if (-not (Test-Path $Binary)) {
     exit 1
 }
 
-Write-Host "=== LocalShot Windows Performance Benchmark ==="
+Write-Host "=== Frem Windows Performance Benchmark ==="
 Write-Host "Binary: $Binary"
 
-$env:LOCALSHOT_PERF = "1"
+$env:FREM_PERF = "1"
 $proc = Start-Process -FilePath $Binary -ArgumentList "--daemon" -PassThru
 Start-Sleep -Seconds 2
 

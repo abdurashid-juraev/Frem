@@ -5,9 +5,9 @@
 //!   (`Idle -> Starting -> Recording <-> Paused -> Finalizing -> Saving -> Idle`)
 //!   with RAII guards so panics or early returns can never leave the recorder stuck.
 //! - 2-stage bounded zero-alloc pipeline:
-//!   - Stage 1 (`localshot-rec-capture`): captures RGBA frames into a fixed 3-buffer
+//!   - Stage 1 (`frem-rec-capture`): captures RGBA frames into a fixed 3-buffer
 //!     ring pool and pauses with 0% CPU via `Condvar`.
-//!   - Stage 2 (`localshot-rec-encode`): converts RGBA -> YUV420 via OpenH264 SIMD,
+//!   - Stage 2 (`frem-rec-encode`): converts RGBA -> YUV420 via OpenH264 SIMD,
 //!     encodes H.264, and streams NAL units directly to [`crate::mp4_muxer::Mp4Writer`].
 //! - Memory stays strictly bounded regardless of recording length, and OS working
 //!   memory is trimmed after finalization on both Linux and Windows.
@@ -168,8 +168,8 @@ pub fn recommended_bitrate_bps(width: u32, height: u32, fps: RecordingFps) -> u3
 pub fn temp_recording_dir() -> PathBuf {
     dirs::cache_dir()
         .or_else(dirs::data_local_dir)
-        .map(|p| p.join("localshot").join("recordings"))
-        .unwrap_or_else(|| std::env::temp_dir().join("localshot-recordings"))
+        .map(|p| p.join("frem").join("recordings"))
+        .unwrap_or_else(|| std::env::temp_dir().join("frem-recordings"))
 }
 
 static TEMP_REC_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -183,10 +183,10 @@ pub fn create_temp_recording_path() -> Result<PathBuf, String> {
     let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
     let pid = std::process::id();
     let seq = TEMP_REC_SEQ.fetch_add(1, Ordering::Relaxed);
-    Ok(base_dir.join(format!("localshot_rec_{}_{}_{}.mp4", stamp, pid, seq)))
+    Ok(base_dir.join(format!("frem_rec_{}_{}_{}.mp4", stamp, pid, seq)))
 }
 
-/// Removes orphaned temporary `localshot_rec_*.mp4` files older than `max_age`.
+/// Removes orphaned temporary `frem_rec_*.mp4` files older than `max_age`.
 /// Called safely on daemon startup to prevent disk leaks after crashes.
 pub fn cleanup_stale_temp_recordings(max_age: Duration) -> usize {
     let dir = temp_recording_dir();
@@ -200,7 +200,7 @@ pub fn cleanup_stale_temp_recordings(max_age: Duration) -> usize {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with("localshot_rec_") || !name.ends_with(".mp4") {
+        if !name.starts_with("frem_rec_") || !name.ends_with(".mp4") {
             continue;
         }
         let is_stale = entry
@@ -822,7 +822,7 @@ impl RecorderController {
         let shared_enc = shared.clone();
         let path_enc = temp_path.clone();
         let encode_worker = thread::Builder::new()
-            .name("localshot-rec-encode".into())
+            .name("frem-rec-encode".into())
             .spawn(move || {
                 run_encode_loop(
                     width, height, encoder, writer, fps, path_enc, shared_enc, full_rx, empty_tx,
@@ -835,7 +835,7 @@ impl RecorderController {
 
         let shared_cap = shared.clone();
         let capture_worker = match thread::Builder::new()
-            .name("localshot-rec-capture".into())
+            .name("frem-rec-capture".into())
             .spawn(move || {
                 run_capture_loop(capturer, fps, shared_cap, empty_rx, full_tx);
             }) {
@@ -1616,7 +1616,7 @@ mod tests {
 
     #[test]
     fn test_move_temp_recording_unique_prevents_overwrite() {
-        let dir = std::env::temp_dir().join(format!("localshot_rec_uniq_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("frem_rec_uniq_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -1672,7 +1672,7 @@ mod tests {
     #[test]
     fn test_end_to_end_openh264_mp4_recording_2stage_pipeline() {
         let tmp =
-            std::env::temp_dir().join(format!("localshot_e2e_rec_{}.mp4", std::process::id()));
+            std::env::temp_dir().join(format!("frem_e2e_rec_{}.mp4", std::process::id()));
         let _ = fs::remove_file(&tmp);
 
         let ctrl = RecorderController::new();
@@ -1722,7 +1722,7 @@ mod tests {
     #[test]
     fn test_cancel_removes_temp_file_and_resets_idle() {
         let tmp =
-            std::env::temp_dir().join(format!("localshot_cancel_rec_{}.mp4", std::process::id()));
+            std::env::temp_dir().join(format!("frem_cancel_rec_{}.mp4", std::process::id()));
         let _ = fs::remove_file(&tmp);
 
         let ctrl = RecorderController::new();

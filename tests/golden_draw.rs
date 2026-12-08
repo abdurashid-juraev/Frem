@@ -1,5 +1,5 @@
 use image::{Rgba, RgbaImage};
-use localshot::draw::Annotation;
+use frem::draw::Annotation;
 use std::path::Path;
 
 fn make_solid_canvas(w: u32, h: u32, color: [u8; 4]) -> RgbaImage {
@@ -149,7 +149,7 @@ fn golden_text_annotation() {
     Annotation::Text {
         x: 12,
         y: 16,
-        text: "LocalShot QA".to_string(),
+        text: "Frem QA".to_string(),
         color: [255, 255, 255, 255],
         font_size: 20.0,
     }

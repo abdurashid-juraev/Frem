@@ -75,7 +75,7 @@ impl HybridWinRegionCapturer {
                 }
                 Err(e) => {
                     eprintln!(
-                        "LocalShot: DXGI Desktop Duplication unavailable ({}); using hardened GDI capture.",
+                        "Frem: DXGI Desktop Duplication unavailable ({}); using hardened GDI capture.",
                         e
                     );
                 }
@@ -100,7 +100,7 @@ impl FrameCapturer for HybridWinRegionCapturer {
                 Err(err) => {
                     self.dxgi_failures += 1;
                     eprintln!(
-                        "LocalShot: DXGI capture error ({}); falling back to GDI.",
+                        "Frem: DXGI capture error ({}); falling back to GDI.",
                         err
                     );
                     self.backend = ActiveBackend::Uninitialized;

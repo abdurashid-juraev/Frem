@@ -4,7 +4,7 @@ param(
 
 Add-Type -AssemblyName System.Drawing
 
-function Create-LocalShotIcon {
+function Create-FremIcon {
     param([string]$TargetIcoPath)
 
     $sizes = @(256, 64, 48, 32, 16)
@@ -122,4 +122,4 @@ function Create-LocalShotIcon {
     Write-Output "ICO successfully created at $TargetIcoPath"
 }
 
-Create-LocalShotIcon -TargetIcoPath $OutIcoPath
+Create-FremIcon -TargetIcoPath $OutIcoPath

@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Professional Installer Builder for LocalShot
+    Professional Installer Builder for Frem
 .DESCRIPTION
     Compiles the release executable and packages it into a professional
-    Windows setup file (dist\LocalShot-Setup-0.1.0.exe) using Inno Setup.
+    Windows setup file (dist\Frem-Setup-0.1.0.exe) using Inno Setup.
 #>
 
 $ErrorActionPreference = "Stop"
@@ -12,14 +12,14 @@ $rootDir = Split-Path -Parent $scriptDir
 Set-Location $rootDir
 
 Write-Host "================================================" -ForegroundColor Cyan
-Write-Host "   LocalShot Professional Installer Yaratuvchi   " -ForegroundColor Cyan
+Write-Host "   Frem Professional Installer Yaratuvchi   " -ForegroundColor Cyan
 Write-Host "================================================" -ForegroundColor Cyan
 
 # 1. Binary tekshirish yoki yig'ish (Cargo build)
-$releaseExe = Join-Path $rootDir "target\release\localshot.exe"
+$releaseExe = Join-Path $rootDir "target\release\frem.exe"
 
 if (-not (Test-Path $releaseExe)) {
-    Write-Host "`n[*] localshot.exe topilmadi. Cargo orqali yig'ish (build) tekshirilmoqda..." -ForegroundColor Yellow
+    Write-Host "`n[*] frem.exe topilmadi. Cargo orqali yig'ish (build) tekshirilmoqda..." -ForegroundColor Yellow
     
     $cargo = Get-Command "cargo" -ErrorAction SilentlyContinue
     if (-not $cargo -and (Test-Path "$HOME\.cargo\bin\cargo.exe")) {
@@ -37,14 +37,14 @@ if (-not (Test-Path $releaseExe)) {
         }
     } else {
         Write-Host "`n[!] Rust (cargo) topilmadi!" -ForegroundColor Red
-        Write-Host "    Iltimos, avval dasturni build qiling yoki 'target\release\localshot.exe' faylini joylashtiring." -ForegroundColor Yellow
+        Write-Host "    Iltimos, avval dasturni build qiling yoki 'target\release\frem.exe' faylini joylashtiring." -ForegroundColor Yellow
         Write-Host "    Agar Rust o'rnatilmagan bo'lsa: https://rustup.rs orqali o'rnating." -ForegroundColor White
         exit 1
     }
 }
 
 if (-not (Test-Path $releaseExe)) {
-    Write-Host "`n[!] target\release\localshot.exe topilmadi!" -ForegroundColor Red
+    Write-Host "`n[!] target\release\frem.exe topilmadi!" -ForegroundColor Red
     exit 1
 }
 
@@ -114,7 +114,7 @@ $issFile = Join-Path $scriptDir "installer.iss"
 & "$isccPath" "$issFile"
 
 $distDir = Join-Path $rootDir "dist"
-$setupItem = Get-ChildItem -Path $distDir -Filter "LocalShot-Setup-*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$setupItem = Get-ChildItem -Path $distDir -Filter "Frem-Setup-*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $setupExe = if ($setupItem) { $setupItem.FullName } else { $null }
 
 if ($setupExe -and (Test-Path $setupExe)) {

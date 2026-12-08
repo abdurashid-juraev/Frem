@@ -22,7 +22,7 @@ component ResizeHandleDot inherits Rectangle {
     width: 10px;
     height: 10px;
     background: #ffffff;
-    border-color: #0088ff;
+    border-color: #f43f5e;
     border-width: 1.5px;
     border-radius: 2px;
     drop-shadow-blur: 3px;
@@ -36,7 +36,7 @@ component ToolButton inherits Rectangle {
     in property <string> tooltip-side: "left"; // "left", "top", "right"
     in property <bool> active: false;
     in property <color> hover-tint: #ffffff22;
-    in property <color> active-bg: #2563eb;
+    in property <color> active-bg: #f43f5e;
     in property <color> custom-icon-color: #cbd5e1;
     in property <color> hover-icon-color: #ffffff;
     callback clicked();
@@ -45,7 +45,7 @@ component ToolButton inherits Rectangle {
     height: 38px;
     border-radius: 8px;
     background: root.active ? root.active-bg : (touch.has-hover ? root.hover-tint : transparent);
-    border-color: root.active ? #60a5fa : (touch.has-hover ? #ffffff33 : transparent);
+    border-color: root.active ? #fb7185 : (touch.has-hover ? #ffffff33 : transparent);
     border-width: 1px;
 
     Image {
@@ -68,9 +68,9 @@ component ToolButton inherits Rectangle {
         y: root.tooltip-side == "top" ? -34px : (parent.height - self.height) / 2;
         width: tip-layout.preferred-width + 18px;
         height: 28px;
-        background: #0f172a;
+        background: #111318;
         border-radius: 6px;
-        border-color: #334155;
+        border-color: #272b36;
         border-width: 1px;
         drop-shadow-blur: 10px;
         drop-shadow-color: #000000bb;
@@ -139,9 +139,9 @@ component ColorDot inherits Rectangle {
         y: (parent.height - self.height) / 2;
         width: dot-tip-txt.preferred-width + 16px;
         height: 24px;
-        background: #0f172a;
+        background: #111318;
         border-radius: 5px;
-        border-color: #334155;
+        border-color: #272b36;
         border-width: 1px;
         drop-shadow-blur: 8px;
         drop-shadow-color: #000000aa;
@@ -159,7 +159,7 @@ component ColorDot inherits Rectangle {
 }
 
 export component OverlayWindow inherits Window {
-    title: "localshot-overlay";
+    title: "frem-overlay";
     in-out property <image> background-image;
     in-out property <[ImageTile]> bg-tiles;
     in-out property <image> preview-image;
@@ -400,7 +400,7 @@ export component OverlayWindow inherits Window {
         Rectangle {
             width: 100%;
             height: 100%;
-            border-color: root.overlay-mode == OverlayMode.RecordSelect ? #ef4444 : #0088ff;
+            border-color: root.overlay-mode == OverlayMode.RecordSelect ? #f43f5e : #f43f5e;
             border-width: 1.5px;
         }
     }
@@ -411,7 +411,7 @@ export component OverlayWindow inherits Window {
         y: root.sel-y - 2px;
         width: root.sel-w + 4px;
         height: root.sel-h + 4px;
-        border-color: root.rec-is-finalizing ? #64748b : (root.rec-is-paused ? #f59e0b : #ef4444);
+        border-color: root.rec-is-finalizing ? #64748b : (root.rec-is-paused ? #f59e0b : #f43f5e);
         border-width: 2px;
     }
 
@@ -421,9 +421,9 @@ export component OverlayWindow inherits Window {
         y: root.rec-bar-y;
         width: 316px;
         height: 46px;
-        background: #141821f5;
+        background: #111318f5;
         border-radius: 10px;
-        border-color: root.rec-is-finalizing ? #64748b : (root.rec-is-paused ? #f59e0b : #ef4444);
+        border-color: root.rec-is-finalizing ? #64748b : (root.rec-is-paused ? #f59e0b : #f43f5e);
         border-width: 1.5px;
         drop-shadow-blur: 14px;
         drop-shadow-color: #000000aa;
@@ -444,7 +444,7 @@ export component OverlayWindow inherits Window {
                     height: 10px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 5px;
-                    background: root.rec-is-finalizing ? #94a3b8 : (root.rec-is-paused ? #f59e0b : #ef4444);
+                    background: root.rec-is-finalizing ? #94a3b8 : (root.rec-is-paused ? #f59e0b : #f43f5e);
                 }
 
                 Text {
@@ -461,7 +461,7 @@ export component OverlayWindow inherits Window {
                     y: (parent.height - self.height) / 2;
                     border-radius: 4px;
                     background: #1e293b;
-                    border-color: #334155;
+                    border-color: #272b36;
                     border-width: 1px;
 
                     ov-fps-lbl := Text {
@@ -485,7 +485,7 @@ export component OverlayWindow inherits Window {
                     height: 30px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: root.rec-is-finalizing ? #1e293b88 : (ov-pause-ta.pressed ? #475569 : (ov-pause-ta.has-hover ? #334155 : #1e293b));
+                    background: root.rec-is-finalizing ? #1e293b88 : (ov-pause-ta.pressed ? #475569 : (ov-pause-ta.has-hover ? #272b36 : #1e293b));
                     border-color: root.rec-is-paused ? #f59e0b : #475569;
                     border-width: 1px;
 
@@ -513,7 +513,7 @@ export component OverlayWindow inherits Window {
                     height: 30px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: root.rec-is-finalizing ? #7f1d1d : (ov-stop-ta.pressed ? #b91c1c : (ov-stop-ta.has-hover ? #dc2626 : #ef4444));
+                    background: root.rec-is-finalizing ? #7f1d1d : (ov-stop-ta.pressed ? #be123c : (ov-stop-ta.has-hover ? #e11d48 : #f43f5e));
 
                     Text {
                         text: root.rec-is-finalizing ? "..." : "Stop";
@@ -539,7 +539,7 @@ export component OverlayWindow inherits Window {
                     height: 30px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: root.rec-is-finalizing ? transparent : (ov-cancel-ta.pressed ? #ef444455 : (ov-cancel-ta.has-hover ? #ef444433 : transparent));
+                    background: root.rec-is-finalizing ? transparent : (ov-cancel-ta.pressed ? #f43f5e55 : (ov-cancel-ta.has-hover ? #f43f5e33 : transparent));
 
                     Image {
                         width: 14px;
@@ -569,7 +569,7 @@ export component OverlayWindow inherits Window {
         y: root.text-edit-y;
         width: max(80px, min(root.text-edit-max-w, text-editor.preferred-width + 16px));
         height: max(32px, min(root.text-edit-max-h, text-editor.preferred-height + 12px));
-        background: #0f172a55;
+        background: #11131855;
         border-color: #38bdf8;
         border-width: 1px;
         border-radius: 3px;
@@ -607,9 +607,9 @@ export component OverlayWindow inherits Window {
         y: root.sel-y > 28px ? root.sel-y - 28px : root.sel-y + 6px;
         width: 104px;
         height: 24px;
-        background: #0f172aee;
+        background: #111318ee;
         border-radius: 6px;
-        border-color: #334155;
+        border-color: #272b36;
         border-width: 1px;
         drop-shadow-blur: 8px;
         drop-shadow-color: #00000088;
@@ -657,9 +657,9 @@ export component OverlayWindow inherits Window {
         y: root.horiz-toolbar-y;
         width: 320px;
         height: 46px;
-        background: #141821f2;
+        background: #111318f2;
         border-radius: 10px;
-        border-color: #334155;
+        border-color: #272b36;
         border-width: 1px;
         drop-shadow-blur: 14px;
         drop-shadow-color: #00000088;
@@ -677,7 +677,7 @@ export component OverlayWindow inherits Window {
                 height: 30px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 6px;
-                background: rs-cancel-ta.has-hover ? #ef444433 : transparent;
+                background: rs-cancel-ta.has-hover ? #f43f5e33 : transparent;
 
                 Image {
                     width: 14px;
@@ -706,8 +706,8 @@ export component OverlayWindow inherits Window {
                     height: 28px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: root.recording-fps == fps-opt ? #2563eb : (fps-pill-ta.has-hover ? #334155 : #1e293b);
-                    border-color: root.recording-fps == fps-opt ? #60a5fa : #334155;
+                    background: root.recording-fps == fps-opt ? #f43f5e : (fps-pill-ta.has-hover ? #272b36 : #1e293b);
+                    border-color: root.recording-fps == fps-opt ? #fb7185 : #272b36;
                     border-width: 1px;
 
                     Text {
@@ -734,7 +734,7 @@ export component OverlayWindow inherits Window {
                 height: 32px;
                 y: (parent.height - self.height) / 2;
                 border-radius: 7px;
-                background: rs-start-ta.pressed ? #b91c1c : (rs-start-ta.has-hover ? #dc2626 : #ef4444);
+                background: rs-start-ta.pressed ? #be123c : (rs-start-ta.has-hover ? #e11d48 : #f43f5e);
 
                 HorizontalLayout {
                     spacing: 6px;
@@ -779,7 +779,7 @@ export component OverlayWindow inherits Window {
             height: 500px;
             background: #1e222bcc;
             border-radius: 10px;
-            border-color: #334155;
+            border-color: #272b36;
             border-width: 1px;
             drop-shadow-blur: 14px;
             drop-shadow-color: #00000088;
@@ -845,7 +845,7 @@ export component OverlayWindow inherits Window {
                 }
 
                 // Separator line
-                Rectangle { height: 1px; background: #334155; }
+                Rectangle { height: 1px; background: #272b36; }
 
                 // Per-tool size trigger button (opens floating size popover; scroll-wheel adjusts directly)
                 size-btn := Rectangle {
@@ -853,13 +853,13 @@ export component OverlayWindow inherits Window {
                     height: 30px;
                     border-radius: 7px;
                     background: !root.thickness-enabled ? transparent : (
-                        root.show-thickness-picker ? #2563eb : (
-                            size-btn-ta.has-hover ? #ffffff22 : #0f172a66
+                        root.show-thickness-picker ? #f43f5e : (
+                            size-btn-ta.has-hover ? #ffffff22 : #11131866
                         )
                     );
                     border-color: !root.thickness-enabled ? transparent : (
-                        root.show-thickness-picker ? #60a5fa : (
-                            size-btn-ta.has-hover ? #ffffff33 : #334155
+                        root.show-thickness-picker ? #fb7185 : (
+                            size-btn-ta.has-hover ? #ffffff33 : #272b36
                         )
                     );
                     border-width: 1px;
@@ -937,9 +937,9 @@ export component OverlayWindow inherits Window {
                         y: (parent.height - self.height) / 2;
                         width: sz-tip-layout.preferred-width + 18px;
                         height: 28px;
-                        background: #0f172a;
+                        background: #111318;
                         border-radius: 6px;
-                        border-color: #334155;
+                        border-color: #272b36;
                         border-width: 1px;
                         drop-shadow-blur: 10px;
                         drop-shadow-color: #000000bb;
@@ -981,7 +981,7 @@ export component OverlayWindow inherits Window {
                 }
 
                 // Separator line
-                Rectangle { height: 1px; background: #334155; }
+                Rectangle { height: 1px; background: #272b36; }
 
                 // Color palette circles + Custom color
                 HorizontalLayout {
@@ -1020,7 +1020,7 @@ export component OverlayWindow inherits Window {
                         width: 16px;
                         height: 16px;
                         border-radius: 8px;
-                        background: cp-touch.has-hover ? #334155 : #1e293b;
+                        background: cp-touch.has-hover ? #272b36 : #1e293b;
                         border-color: #64748b;
                         border-width: 1px;
                         Text { text: "+"; color: #f8fafc; font-size: 11px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
@@ -1035,7 +1035,7 @@ export component OverlayWindow inherits Window {
                     }
                 }
 
-                Rectangle { height: 1px; background: #334155; }
+                Rectangle { height: 1px; background: #272b36; }
 
                 ToolButton {
                     icon: @image-url("../assets/icons/undo.svg");
@@ -1060,9 +1060,9 @@ export component OverlayWindow inherits Window {
             y: min(root.height - 146px, max(8px, root.vert-toolbar-y + 236px));
             width: 204px;
             height: 136px;
-            background: #0f172aee;
+            background: #111318ee;
             border-radius: 10px;
-            border-color: #334155;
+            border-color: #272b36;
             border-width: 1px;
             drop-shadow-blur: 14px;
             drop-shadow-color: #000000aa;
@@ -1105,7 +1105,7 @@ export component OverlayWindow inherits Window {
                         height: 20px;
                         border-radius: 5px;
                         background: #1e293b;
-                        border-color: #334155;
+                        border-color: #272b36;
                         border-width: 1px;
 
                         sz-val-lbl := Text {
@@ -1130,7 +1130,7 @@ export component OverlayWindow inherits Window {
                         height: 28px;
                         border-radius: 6px;
                         background: root.active-thickness <= root.thickness-min ? #1e293b66 : (
-                            pop-minus-ta.pressed ? #334155 : (pop-minus-ta.has-hover ? #334155cc : #1e293b)
+                            pop-minus-ta.pressed ? #272b36 : (pop-minus-ta.has-hover ? #272b36cc : #1e293b)
                         );
                         border-color: root.active-thickness <= root.thickness-min ? #1e293b : #475569;
                         border-width: 1px;
@@ -1165,7 +1165,7 @@ export component OverlayWindow inherits Window {
                             width: 100%;
                             height: 4px;
                             border-radius: 2px;
-                            background: #334155;
+                            background: #272b36;
                         }
 
                         // Active fill
@@ -1186,7 +1186,7 @@ export component OverlayWindow inherits Window {
                             height: 14px;
                             border-radius: 7px;
                             background: #ffffff;
-                            border-color: #2563eb;
+                            border-color: #f43f5e;
                             border-width: 2px;
                             drop-shadow-blur: 4px;
                             drop-shadow-color: #00000088;
@@ -1219,7 +1219,7 @@ export component OverlayWindow inherits Window {
                         height: 28px;
                         border-radius: 6px;
                         background: root.active-thickness >= root.thickness-max ? #1e293b66 : (
-                            pop-plus-ta.pressed ? #334155 : (pop-plus-ta.has-hover ? #334155cc : #1e293b)
+                            pop-plus-ta.pressed ? #272b36 : (pop-plus-ta.has-hover ? #272b36cc : #1e293b)
                         );
                         border-color: root.active-thickness >= root.thickness-max ? #1e293b : #475569;
                         border-width: 1px;
@@ -1251,10 +1251,10 @@ export component OverlayWindow inherits Window {
                     for preset in [14, 18, 24, 36] : Rectangle {
                         height: 30px;
                         border-radius: 6px;
-                        background: root.active-thickness == preset ? #2563eb : (
-                            txt-preset-ta.has-hover ? #334155 : #1e293b
+                        background: root.active-thickness == preset ? #f43f5e : (
+                            txt-preset-ta.has-hover ? #272b36 : #1e293b
                         );
-                        border-color: root.active-thickness == preset ? #60a5fa : #334155;
+                        border-color: root.active-thickness == preset ? #fb7185 : #272b36;
                         border-width: 1px;
 
                         Text {
@@ -1283,10 +1283,10 @@ export component OverlayWindow inherits Window {
                     for preset in [2, 4, 8, 16] : Rectangle {
                         height: 30px;
                         border-radius: 6px;
-                        background: root.active-thickness == preset ? #2563eb : (
-                            stroke-preset-ta.has-hover ? #334155 : #1e293b
+                        background: root.active-thickness == preset ? #f43f5e : (
+                            stroke-preset-ta.has-hover ? #272b36 : #1e293b
                         );
-                        border-color: root.active-thickness == preset ? #60a5fa : #334155;
+                        border-color: root.active-thickness == preset ? #fb7185 : #272b36;
                         border-width: 1px;
 
                         HorizontalLayout {
@@ -1327,9 +1327,9 @@ export component OverlayWindow inherits Window {
             y: min(root.height - 230px, max(8px, root.vert-toolbar-y + 220px));
             width: 196px;
             height: 218px;
-            background: #0f172aee;
+            background: #111318ee;
             border-radius: 10px;
-            border-color: #334155;
+            border-color: #272b36;
             border-width: 1px;
             drop-shadow-blur: 14px;
             drop-shadow-color: #000000aa;
@@ -1400,7 +1400,7 @@ export component OverlayWindow inherits Window {
                         height: 12px;
                         border-radius: 4px;
                         background: #ffffff;
-                        border-color: #0f172a;
+                        border-color: #111318;
                         border-width: 1px;
                     }
 
@@ -1476,7 +1476,7 @@ export component OverlayWindow inherits Window {
             height: 46px;
             background: #1e222bcc;
             border-radius: 10px;
-            border-color: #334155;
+            border-color: #272b36;
             border-width: 1px;
             drop-shadow-blur: 14px;
             drop-shadow-color: #00000088;
@@ -1496,7 +1496,7 @@ export component OverlayWindow inherits Window {
                     tooltip-title: "Close";
                     tooltip-shortcut: "Esc";
                     tooltip-side: "top";
-                    hover-tint: #ef444433;
+                    hover-tint: #f43f5e33;
                     hover-icon-color: #f87171;
                     clicked => { root.close-requested(); }
                 }
@@ -1505,7 +1505,7 @@ export component OverlayWindow inherits Window {
                     tooltip-title: "Record Video (MP4)";
                     tooltip-shortcut: "Ctrl+R";
                     tooltip-side: "top";
-                    hover-tint: #ef444433;
+                    hover-tint: #f43f5e33;
                     hover-icon-color: #f87171;
                     clicked => { root.record-requested(); }
                 }
@@ -1524,7 +1524,7 @@ export component OverlayWindow inherits Window {
                     tooltip-shortcut: "Ctrl+C";
                     tooltip-side: "top";
                     hover-tint: #3b82f633;
-                    hover-icon-color: #60a5fa;
+                    hover-icon-color: #fb7185;
                     clicked => { root.copy-requested(); }
                 }
             }
@@ -1537,9 +1537,9 @@ export component OverlayWindow inherits Window {
         y: root.loupe-y;
         width: 122px;
         height: 142px;
-        background: #0f172aee;
+        background: #111318ee;
         border-radius: 8px;
-        border-color: #334155;
+        border-color: #272b36;
         border-width: 1px;
         z: 300;
 
@@ -1583,12 +1583,12 @@ export component OverlayWindow inherits Window {
 }
 
 export component RecordingBar inherits Window {
-    title: "LocalShot — Recording";
+    title: "Frem — Recording";
     no-frame: true;
     always-on-top: true;
     width: 320px;
     height: 48px;
-    background: #141821;
+    background: #111318;
 
     in-out property <string> elapsed-text: "00:00";
     in-out property <string> fps-text: "30 FPS";
@@ -1606,8 +1606,8 @@ export component RecordingBar inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #141821;
-        border-color: root.is-finalizing ? #64748b : ((root.is-paused || root.is-confirming-cancel) ? #f59e0b : #ef4444);
+        background: #111318;
+        border-color: root.is-finalizing ? #64748b : ((root.is-paused || root.is-confirming-cancel) ? #f59e0b : #f43f5e);
         border-width: 2px;
 
         // Normal Recording / Paused / Saving bar
@@ -1653,7 +1653,7 @@ export component RecordingBar inherits Window {
                         height: 10px;
                         y: (parent.height - self.height) / 2;
                         border-radius: 5px;
-                        background: root.is-finalizing ? #94a3b8 : (root.is-paused ? #f59e0b : #ef4444);
+                        background: root.is-finalizing ? #94a3b8 : (root.is-paused ? #f59e0b : #f43f5e);
                     }
 
                     Text {
@@ -1670,7 +1670,7 @@ export component RecordingBar inherits Window {
                         y: (parent.height - self.height) / 2;
                         border-radius: 4px;
                         background: #1e293b;
-                        border-color: #334155;
+                        border-color: #272b36;
                         border-width: 1px;
 
                         fps-lbl := Text {
@@ -1696,7 +1696,7 @@ export component RecordingBar inherits Window {
                     height: 30px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: root.is-finalizing ? #1e293b88 : (pause-ta.pressed ? #475569 : (pause-ta.has-hover ? #334155 : #1e293b));
+                    background: root.is-finalizing ? #1e293b88 : (pause-ta.pressed ? #475569 : (pause-ta.has-hover ? #272b36 : #1e293b));
                     border-color: root.is-paused ? #f59e0b : #475569;
                     border-width: 1px;
 
@@ -1724,7 +1724,7 @@ export component RecordingBar inherits Window {
                     height: 30px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: root.is-finalizing ? #7f1d1d : (stop-ta.pressed ? #b91c1c : (stop-ta.has-hover ? #dc2626 : #ef4444));
+                    background: root.is-finalizing ? #7f1d1d : (stop-ta.pressed ? #be123c : (stop-ta.has-hover ? #e11d48 : #f43f5e));
 
                     Text {
                         text: root.is-finalizing ? "..." : "Stop";
@@ -1750,7 +1750,7 @@ export component RecordingBar inherits Window {
                     height: 30px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: root.is-finalizing ? transparent : (cancel-ta.pressed ? #ef444455 : (cancel-ta.has-hover ? #ef444433 : transparent));
+                    background: root.is-finalizing ? transparent : (cancel-ta.pressed ? #f43f5e55 : (cancel-ta.has-hover ? #f43f5e33 : transparent));
 
                     Image {
                         width: 14px;
@@ -1861,7 +1861,7 @@ export component RecordingBar inherits Window {
                     height: 30px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: c-del-ta.pressed ? #b91c1c : (c-del-ta.has-hover ? #dc2626 : #ef4444);
+                    background: c-del-ta.pressed ? #be123c : (c-del-ta.has-hover ? #e11d48 : #f43f5e);
 
                     Text {
                         text: "Delete";
@@ -1886,7 +1886,7 @@ export component RecordingBar inherits Window {
                     height: 30px;
                     y: (parent.height - self.height) / 2;
                     border-radius: 6px;
-                    background: c-back-ta.pressed ? #475569 : (c-back-ta.has-hover ? #334155 : #1e293b);
+                    background: c-back-ta.pressed ? #475569 : (c-back-ta.has-hover ? #272b36 : #1e293b);
                     border-color: #475569;
                     border-width: 1px;
 
@@ -1914,7 +1914,7 @@ export component RecordingBar inherits Window {
 /// Click-through, transparent recording boundary indicator (used on Windows alongside
 /// the floating RecordingBar so users can click any window on screen while recording).
 export component RecordingBorderWindow inherits Window {
-    title: "LocalShot — Recording Frame";
+    title: "Frem — Recording Frame";
     no-frame: true;
     always-on-top: true;
     background: transparent;
@@ -1926,7 +1926,7 @@ export component RecordingBorderWindow inherits Window {
         width: 100%;
         height: 100%;
         background: transparent;
-        border-color: root.is-finalizing ? #64748b : (root.is-paused ? #f59e0b : #ef4444);
+        border-color: root.is-finalizing ? #64748b : (root.is-paused ? #f59e0b : #f43f5e);
         border-width: 2px;
     }
 }

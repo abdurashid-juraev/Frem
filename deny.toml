@@ -11,7 +11,7 @@ db-path = "~/.cargo/advisory-db"
 yanked = "warn"
 unmaintained = "workspace"
 ignore = [
-    # chrono 0.4.45 is used by localshot and i-slint-core; no drop-in upgrade in 0.4.x
+    # chrono 0.4.45 is used by frem and i-slint-core; no drop-in upgrade in 0.4.x
     "RUSTSEC-2026-0543",
 ]
 

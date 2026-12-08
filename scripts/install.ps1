@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS
-    LocalShot Windows Installer & Launcher Creator
+    Frem Windows Installer & Launcher Creator
 .DESCRIPTION
-    Installs LocalShot to %LOCALAPPDATA%\LocalShot, embeds icon, and creates
+    Installs Frem to %LOCALAPPDATA%\Frem, embeds icon, and creates
     Desktop and Start Menu launchers.
 #>
 
@@ -13,13 +13,13 @@ $rootDir = Split-Path -Parent $scriptDir
 Set-Location $rootDir
 
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "       LocalShot Windows Installer      " -ForegroundColor Cyan
+Write-Host "       Frem Windows Installer      " -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 
-# 1. Locate or Build localshot.exe
-$releaseExe = Join-Path $rootDir "target\release\localshot.exe"
-$debugExe   = Join-Path $rootDir "target\debug\localshot.exe"
-$rootExe    = Join-Path $rootDir "localshot.exe"
+# 1. Locate or Build frem.exe
+$releaseExe = Join-Path $rootDir "target\release\frem.exe"
+$debugExe   = Join-Path $rootDir "target\debug\frem.exe"
+$rootExe    = Join-Path $rootDir "frem.exe"
 
 $sourceExe = $null
 
@@ -51,10 +51,10 @@ if (Test-Path $releaseExe) {
 }
 
 if (-not $sourceExe -or -not (Test-Path $sourceExe)) {
-    Write-Host "[!] localshot.exe topilmadi!" -ForegroundColor Red
+    Write-Host "[!] frem.exe topilmadi!" -ForegroundColor Red
     Write-Host "    Iltimos, avval dasturni yig'ing (build qiling):" -ForegroundColor Yellow
     Write-Host "    1. Rust o'rnatilgan bo'lsa: cargo build --release" -ForegroundColor White
-    Write-Host "    2. Yoki tayyor 'localshot.exe' faylini ushbu papkaga qo'ying." -ForegroundColor White
+    Write-Host "    2. Yoki tayyor 'frem.exe' faylini ushbu papkaga qo'ying." -ForegroundColor White
     exit 1
 }
 
@@ -70,20 +70,20 @@ if (-not (Test-Path $iconSource)) {
     }
 }
 
-# 3. O'rnatish manzili: %LOCALAPPDATA%\LocalShot
-$installDir = Join-Path $env:LOCALAPPDATA "LocalShot"
+# 3. O'rnatish manzili: %LOCALAPPDATA%\Frem
+$installDir = Join-Path $env:LOCALAPPDATA "Frem"
 if (-not (Test-Path $installDir)) {
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 }
 
-$destExe  = Join-Path $installDir "localshot.exe"
+$destExe  = Join-Path $installDir "frem.exe"
 $destIcon = Join-Path $installDir "icon.ico"
 
-# Stop running daemon gracefully before replacing localshot.exe
+# Stop running daemon gracefully before replacing frem.exe
 if (Test-Path $destExe) {
     try { & $destExe --quit | Out-Null } catch {}
     Start-Sleep -Milliseconds 350
-    Get-Process -Name "localshot" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "frem" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "[*] Fayllar $installDir papkasiga ko'chirilmoqda..." -ForegroundColor Cyan
@@ -112,30 +112,30 @@ function Create-LauncherShortcut {
     } else {
         $shortcut.IconLocation = "$TargetPath,0"
     }
-    # Global Ctrl+Alt+S is registered natively by the LocalShot daemon; do not assign
+    # Global Ctrl+Alt+S is registered natively by the Frem daemon; do not assign
     # a Windows Explorer .lnk Hotkey here or Explorer will steal Ctrl+Alt+S from the daemon.
     $shortcut.Save()
 }
 
 # 4.1. Desktop Shortcut (Ish stoli)
 $desktopDir = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Desktop)
-$desktopLnk = Join-Path $desktopDir "LocalShot.lnk"
-Create-LauncherShortcut -ShortcutPath $desktopLnk -TargetPath $destExe -IconPath $destIcon -Description "LocalShot - Offline Screenshot Tool (Ctrl+Alt+S)"
+$desktopLnk = Join-Path $desktopDir "Frem.lnk"
+Create-LauncherShortcut -ShortcutPath $desktopLnk -TargetPath $destExe -IconPath $destIcon -Description "Frem - Offline Screenshot Tool (Ctrl+Alt+S)"
 
 # 4.2. Start Menu Shortcut (Pusk menyusi / Windows Search)
 $startProgramsDir = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Programs)
-$startMenuLnk = Join-Path $startProgramsDir "LocalShot.lnk"
-Create-LauncherShortcut -ShortcutPath $startMenuLnk -TargetPath $destExe -IconPath $destIcon -Description "LocalShot - Offline Screenshot Tool"
+$startMenuLnk = Join-Path $startProgramsDir "Frem.lnk"
+Create-LauncherShortcut -ShortcutPath $startMenuLnk -TargetPath $destExe -IconPath $destIcon -Description "Frem - Offline Screenshot Tool"
 
-# 5. User PATH ga qo'shish (Win + R orqali yoki terminaldan 'localshot' deb ochish uchun)
+# 5. User PATH ga qo'shish (Win + R orqali yoki terminaldan 'frem' deb ochish uchun)
 $userPath = [System.Environment]::GetEnvironmentVariable("Path", "User")
 if ($userPath -notlike "*$installDir*") {
     [System.Environment]::SetEnvironmentVariable("Path", "$userPath;$installDir", "User")
-    Write-Host "[+] LocalShot foydalanuvchi PATH muhitiga qo'shildi." -ForegroundColor Green
+    Write-Host "[+] Frem foydalanuvchi PATH muhitiga qo'shildi." -ForegroundColor Green
 }
 
 Write-Host "`n========================================" -ForegroundColor Green
-Write-Host "   LocalShot muvaffaqiyatli o'rnatildi! " -ForegroundColor Green
+Write-Host "   Frem muvaffaqiyatli o'rnatildi! " -ForegroundColor Green
 Write-Host "========================================" -ForegroundColor Green
 Write-Host "[*] Desktop yorlig'i:  $desktopLnk" -ForegroundColor White
 Write-Host "[*] Start Menyu:       $startMenuLnk" -ForegroundColor White

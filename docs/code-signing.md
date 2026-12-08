@@ -1,8 +1,8 @@
-# LocalShot Windows Code-Signing & Release Verification Plan
+# Frem Windows Code-Signing & Release Verification Plan
 
-## 1. Why LocalShot Triggers SmartScreen and Antivirus False Positives
+## 1. Why Frem Triggers SmartScreen and Antivirus False Positives
 
-LocalShot combines three behaviors that heuristic AV engines and Windows Defender SmartScreen treat as high-risk when an executable is unsigned:
+Frem combines three behaviors that heuristic AV engines and Windows Defender SmartScreen treat as high-risk when an executable is unsigned:
 
 1. **Global keyboard hooks / hotkeys** (`RegisterHotKey` for `PrintScreen` and `Ctrl+Alt+S`) — often flagged as keylogger-like behavior by static/behavioral heuristics.
 2. **Screen capture APIs** (`xcap` / DXGI Desktop Duplication / GDI `BitBlt`) — flagged as spyware/infostealer behavior when combined with network access.
@@ -16,8 +16,8 @@ Without a valid Authenticode signature, Windows Defender SmartScreen displays *"
 - **Cost**: ~$9.99/month (Basic tier), no physical HSM USB token required.
 - **Benefits**: Microsoft-rooted identity, integrates directly into GitHub Actions via `azure/trusted-signing-action`, builds SmartScreen reputation much faster than standard OV certificates.
 - **Targets to sign**:
-  1. `localshot.exe` (inside the installer and portable zip)
-  2. `LocalShot-Setup-<version>-x64.exe` (NSIS/Inno Setup installer)
+  1. `frem.exe` (inside the installer and portable zip)
+  2. `Frem-Setup-<version>-x64.exe` (NSIS/Inno Setup installer)
 
 ### Option B: Traditional OV / EV Code-Signing Certificate
 - Requires an HSM-backed certificate (YubiKey / cloud HSM per CA/B Forum rules).
@@ -28,22 +28,22 @@ Always timestamp Authenticode signatures using an RFC 3161 server (e.g. `http://
 
 ## 3. Updater Cryptographic Authenticity (`minisign`)
 
-Even with Authenticode on the installer, LocalShot verifies a detached **Minisign** (Ed25519 + BLAKE2b prehashed) signature before executing any downloaded update:
+Even with Authenticode on the installer, Frem verifies a detached **Minisign** (Ed25519 + BLAKE2b prehashed) signature before executing any downloaded update:
 
 - **Public key**: Embedded in `src/updater.rs` (`UPDATER_MINISIGN_PUBKEY`).
-  - Before cutting production signed releases, generate a release keypair with `minisign -G -p localshot.pub -s localshot.key`, store `localshot.key` + passphrase in GitHub Actions Secrets (never commit the secret key), and replace `UPDATER_MINISIGN_PUBKEY` with the base64 public key line from `localshot.pub`.
+  - Before cutting production signed releases, generate a release keypair with `minisign -G -p frem.pub -s frem.key`, store `frem.key` + passphrase in GitHub Actions Secrets (never commit the secret key), and replace `UPDATER_MINISIGN_PUBKEY` with the base64 public key line from `frem.pub`.
 - **Release assets**: Every Windows release must upload both:
-  - `LocalShot-Setup-<version>-x64.exe`
-  - `LocalShot-Setup-<version>-x64.exe.minisig`
+  - `Frem-Setup-<version>-x64.exe`
+  - `Frem-Setup-<version>-x64.exe.minisig`
 - **Signing in CI**:
   ```bash
-  minisign -S -s localshot.key -m "LocalShot-Setup-${VERSION}-x64.exe" \
-    -t "LocalShot v${VERSION} release"
+  minisign -S -s frem.key -m "Frem-Setup-${VERSION}-x64.exe" \
+    -t "Frem v${VERSION} release"
   ```
 - **Client enforcement**:
   - HTTPS-only, `redirects(0)` with per-hop host allowlist (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`).
   - Maximum download size enforced (200 MB for installer, 64 KB for `.minisig`).
-  - Downloaded to `dirs::cache_dir()/localshot/updates/` with a randomized filename, streamed through `minisign_verify::PublicKey::verify_stream`, and deleted immediately if verification fails.
+  - Downloaded to `dirs::cache_dir()/frem/updates/` with a randomized filename, streamed through `minisign_verify::PublicKey::verify_stream`, and deleted immediately if verification fails.
 
 ## 4. Antivirus Submission & False-Positive Mitigation
 

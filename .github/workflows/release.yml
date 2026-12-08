@@ -1,4 +1,4 @@
-name: LocalShot CI/CD Pipeline
+name: Frem CI/CD Pipeline
 
 on:
   push:
@@ -101,10 +101,10 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact_name: localshot-windows-x86_64.zip
+            artifact_name: frem-windows-x86_64.zip
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact_name: localshot-linux-x86_64.tar.gz
+            artifact_name: frem-linux-x86_64.tar.gz
 
     steps:
       - name: Checkout Repository
@@ -148,7 +148,7 @@ jobs:
         shell: powershell
         run: |
           if (-not (Test-Path target\release)) { New-Item -ItemType Directory -Path target\release | Out-Null }
-          Copy-Item target\${{ matrix.target }}\release\localshot.exe target\release\localshot.exe -Force
+          Copy-Item target\${{ matrix.target }}\release\frem.exe target\release\frem.exe -Force
 
           & powershell -ExecutionPolicy Bypass -File .\scripts\make_icon.ps1
 
@@ -160,14 +160,14 @@ jobs:
           }
 
           if (-not (Test-Path dist)) { New-Item -ItemType Directory -Path dist | Out-Null }
-          Compress-Archive -Path target\${{ matrix.target }}\release\localshot.exe -DestinationPath dist\localshot-windows-x86_64.zip
+          Compress-Archive -Path target\${{ matrix.target }}\release\frem.exe -DestinationPath dist\frem-windows-x86_64.zip
 
       # Linux Artifact Packaging
       - name: Build Linux Archive
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist
-          tar -czvf dist/localshot-linux-x86_64.tar.gz -C target/${{ matrix.target }}/release localshot
+          tar -czvf dist/frem-linux-x86_64.tar.gz -C target/${{ matrix.target }}/release frem
 
       - name: Upload Build Artifacts for Checksum & Signing
         uses: actions/upload-artifact@v4
@@ -208,12 +208,12 @@ jobs:
             exit 0
           fi
           sudo apt-get update && sudo apt-get install -y minisign
-          printf '%s\n' "$MINISIGN_KEY" > /tmp/localshot.key
-          chmod 600 /tmp/localshot.key
-          trap 'rm -f /tmp/localshot.key' EXIT
+          printf '%s\n' "$MINISIGN_KEY" > /tmp/frem.key
+          chmod 600 /tmp/frem.key
+          trap 'rm -f /tmp/frem.key' EXIT
           for f in SHA256SUMS *.exe *.zip *.tar.gz; do
             [ -e "$f" ] || continue
-            printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s /tmp/localshot.key -m "$f" -t "LocalShot ${GITHUB_REF_NAME}"
+            printf '%s\n' "$MINISIGN_PASSWORD" | minisign -S -s /tmp/frem.key -m "$f" -t "Frem ${GITHUB_REF_NAME}"
           done
 
       - name: Upload Artifacts to GitHub Release

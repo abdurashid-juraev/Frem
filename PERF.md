@@ -1,7 +1,7 @@
-# LocalShot Performance Targets & Measurements
+# Frem Performance Targets & Measurements
 
 This document tracks **idle daemon RSS** and **capture-to-visible latency** across supported platforms.
-Numbers are measured using `scripts/bench.sh` (Linux) and `scripts/bench.ps1` (Windows) with `LOCALSHOT_PERF=1`.
+Numbers are measured using `scripts/bench.sh` (Linux) and `scripts/bench.ps1` (Windows) with `FREM_PERF=1`.
 
 > **Rule**: Never record estimated or guessed numbers. Untested platforms must be marked `Pending` until measured on real hardware.
 

@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const GITHUB_REPO: &str = "abdurashid-juraev/Localshot";
-const USER_AGENT: &str = "LocalShot-DesktopApp";
+const GITHUB_REPO: &str = "abdurashid-juraev/frem";
+const USER_AGENT: &str = "Frem-DesktopApp";
 const AUTO_CHECK_COOLDOWN_SECS: u64 = 86400; // 24 hours
 #[cfg(target_os = "windows")]
 const MAX_REDIRECT_HOPS: usize = 5;
@@ -33,7 +33,7 @@ pub const UPDATER_MINISIGN_PUBKEY: &str =
     "RWRisCjLJ4GrDuQhZmTrxykjdhb8BpOkMyVkLiixv3xcqVX2ycFIfcvS";
 
 /// Pure check for whether the self-updater should be disabled in package-managed
-/// (`/usr/...`) or AppImage environments unless `LOCALSHOT_ALLOW_UPDATER` is set.
+/// (`/usr/...`) or AppImage environments unless `FREM_ALLOW_UPDATER` is set.
 pub fn is_updater_disabled_with(
     exe_path: Option<&std::path::Path>,
     appimage_env: Option<&str>,
@@ -60,14 +60,14 @@ pub fn is_updater_disabled_with(
 pub fn is_updater_disabled() -> bool {
     let exe = std::env::current_exe().ok();
     let appimage = std::env::var("APPIMAGE").ok();
-    let allow = std::env::var("LOCALSHOT_ALLOW_UPDATER").ok();
+    let allow = std::env::var("FREM_ALLOW_UPDATER").ok();
     is_updater_disabled_with(exe.as_deref(), appimage.as_deref(), allow.as_deref())
 }
 
 fn get_last_check_file() -> Option<PathBuf> {
     dirs::cache_dir()
         .or_else(dirs::data_local_dir)
-        .map(|p| p.join("localshot").join("last_update_check"))
+        .map(|p| p.join("frem").join("last_update_check"))
 }
 
 fn should_check_auto() -> bool {
@@ -133,13 +133,13 @@ pub fn format_changelog(body: &str, max_lines: usize, max_chars: usize) -> Strin
 /// Opens a validated HTTPS web URL in the system's default browser without invoking `cmd.exe`.
 pub fn open_browser(url: &str) {
     if !crate::windows_platform::is_safe_browser_url(url) {
-        eprintln!("LocalShot: Refused to open unsafe browser URL.");
+        eprintln!("Frem: Refused to open unsafe browser URL.");
         return;
     }
     #[cfg(target_os = "windows")]
     {
         if let Err(e) = crate::windows_platform::open_https_url_safe(url) {
-            eprintln!("LocalShot: Failed to open browser: {}", e);
+            eprintln!("Frem: Failed to open browser: {}", e);
         }
     }
     #[cfg(target_os = "macos")]
@@ -152,7 +152,7 @@ pub fn open_browser(url: &str) {
     }
 }
 
-/// Removes leftover staged `localshot-update-*.exe` installers older than `max_age`
+/// Removes leftover staged `frem-update-*.exe` installers older than `max_age`
 /// from the updates cache directory to prevent permanent disk leaks after updates.
 pub fn cleanup_stale_staged_updates(max_age: std::time::Duration) -> usize {
     let Some(dir) = updates_cache_dir() else {
@@ -168,7 +168,7 @@ pub fn cleanup_stale_staged_updates(max_age: std::time::Duration) -> usize {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.starts_with("localshot-update-") || !name.ends_with(".exe") {
+        if !name.starts_with("frem-update-") || !name.ends_with(".exe") {
             continue;
         }
         let is_stale = entry
@@ -240,14 +240,14 @@ pub fn is_newer_version(remote_ver: &str, local_ver: &str) -> bool {
 pub fn updates_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir()
         .or_else(dirs::data_local_dir)
-        .map(|p| p.join("localshot").join("updates"))
+        .map(|p| p.join("frem").join("updates"))
 }
 
 /// Generates an unpredictable filename for a downloaded installer.
 pub fn random_update_filename() -> String {
     let h1 = RandomState::new().build_hasher().finish();
     let h2 = RandomState::new().build_hasher().finish();
-    format!("localshot-update-{:016x}{:016x}.exe", h1, h2)
+    format!("frem-update-{:016x}{:016x}.exe", h1, h2)
 }
 
 /// Computes the exact expected Windows installer asset name for a release tag.
@@ -260,7 +260,7 @@ pub fn expected_installer_asset_name(tag: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!("LocalShot-Setup-{}-x64.exe", version))
+    Some(format!("Frem-Setup-{}-x64.exe", version))
 }
 
 /// Selects the exact `(installer_url, signature_url)` pair from GitHub release assets.
@@ -540,9 +540,9 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
         if interactive {
             show_dialog(
                 use_event_loop,
-                "LocalShot Update",
-                "Updates are disabled because LocalShot is running from a system package (/usr) or AppImage.\n\
-                Use your package manager to update, or set LOCALSHOT_ALLOW_UPDATER=1 to override.",
+                "Frem Update",
+                "Updates are disabled because Frem is running from a system package (/usr) or AppImage.\n\
+                Use your package manager to update, or set FREM_ALLOW_UPDATER=1 to override.",
                 MessageButtons::Ok,
                 MessageLevel::Info,
             );
@@ -573,7 +573,7 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
                 if interactive {
                     show_dialog(
                         use_event_loop,
-                        "LocalShot Update",
+                        "Frem Update",
                         &format!("Failed to parse release information:\n{}", e),
                         MessageButtons::Ok,
                         MessageLevel::Error,
@@ -586,7 +586,7 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
             if interactive {
                 show_dialog(
                     use_event_loop,
-                    "LocalShot Update",
+                    "Frem Update",
                     &format!(
                         "Could not connect to update server.\nPlease check your internet connection.\n\nError: {}",
                         e
@@ -605,7 +605,7 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
             if interactive {
                 show_dialog(
                     use_event_loop,
-                    "LocalShot Update",
+                    "Frem Update",
                     "Could not find release version in server response.",
                     MessageButtons::Ok,
                     MessageLevel::Warning,
@@ -622,7 +622,7 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
             crate::windows_platform::is_safe_browser_url(u)
                 && validate_download_url(u, &["github.com"]).is_ok()
         })
-        .unwrap_or("https://github.com/abdurashid-juraev/Localshot/releases")
+        .unwrap_or("https://github.com/abdurashid-juraev/frem/releases")
         .to_string();
 
     mark_check_timestamp();
@@ -631,9 +631,9 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
         if interactive {
             show_dialog(
                 use_event_loop,
-                "LocalShot - Up to Date",
+                "Frem - Up to Date",
                 &format!(
-                    "You are already using the latest version of LocalShot (v{}).\nNo updates needed!",
+                    "You are already using the latest version of Frem (v{}).\nNo updates needed!",
                     current_version
                 ),
                 MessageButtons::Ok,
@@ -648,7 +648,7 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
     let formatted_notes = format_changelog(raw_notes, 8, 500);
 
     let mut prompt_desc = format!(
-        "A new version of LocalShot is available!\n\n\
+        "A new version of Frem is available!\n\n\
         • Installed version: v{}\n\
         • Latest version:    {}\n\n",
         current_version, latest_tag
@@ -664,7 +664,7 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
 
     let user_choice = show_dialog(
         use_event_loop,
-        "LocalShot Update Available",
+        "Frem Update Available",
         &prompt_desc,
         MessageButtons::YesNo,
         MessageLevel::Info,
@@ -710,7 +710,7 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
                         if crate::daemon::is_recording_active() {
                             show_dialog(
                                 use_event_loop,
-                                "LocalShot Update Ready",
+                                "Frem Update Ready",
                                 "A screen recording is currently active. Please stop and save your recording before installing the update.",
                                 MessageButtons::Ok,
                                 MessageLevel::Warning,
@@ -731,7 +731,7 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
                         let _ = fs::remove_file(&staged_installer);
                         show_dialog(
                             use_event_loop,
-                            "LocalShot Update Failed",
+                            "Frem Update Failed",
                             &format!(
                                 "Update verification or download failed:\n{}\n\nOpening release page in browser instead.",
                                 err
@@ -818,32 +818,32 @@ mod tests {
     fn test_is_updater_disabled_with() {
         use std::path::Path;
         assert!(is_updater_disabled_with(
-            Some(Path::new("/usr/bin/localshot")),
+            Some(Path::new("/usr/bin/frem")),
             None,
             None
         ));
         assert!(is_updater_disabled_with(
-            Some(Path::new("/usr/local/bin/localshot")),
+            Some(Path::new("/usr/local/bin/frem")),
             None,
             None
         ));
         assert!(is_updater_disabled_with(
-            Some(Path::new("/home/user/.local/bin/localshot")),
-            Some("/tmp/LocalShot.AppImage"),
+            Some(Path::new("/home/user/.local/bin/frem")),
+            Some("/tmp/Frem.AppImage"),
             None
         ));
         assert!(!is_updater_disabled_with(
-            Some(Path::new("/home/user/.local/bin/localshot")),
+            Some(Path::new("/home/user/.local/bin/frem")),
             None,
             None
         ));
         assert!(!is_updater_disabled_with(
-            Some(Path::new("/usr/bin/localshot")),
-            Some("/tmp/LocalShot.AppImage"),
+            Some(Path::new("/usr/bin/frem")),
+            Some("/tmp/Frem.AppImage"),
             Some("1")
         ));
         assert!(!is_updater_disabled_with(
-            Some(Path::new("/usr/bin/localshot")),
+            Some(Path::new("/usr/bin/frem")),
             None,
             Some("true")
         ));
@@ -853,27 +853,27 @@ mod tests {
     fn test_asset_selection_exact_pattern() {
         let assets = vec![
             serde_json::json!({
-                "name": "LocalShot-Setup-other.exe",
-                "browser_download_url": "https://github.com/org/repo/releases/download/v0.2.0/LocalShot-Setup-other.exe"
+                "name": "Frem-Setup-other.exe",
+                "browser_download_url": "https://github.com/org/repo/releases/download/v0.2.0/Frem-Setup-other.exe"
             }),
             serde_json::json!({
-                "name": "LocalShot-Setup-0.2.0-x64.exe",
-                "browser_download_url": "https://github.com/org/repo/releases/download/v0.2.0/LocalShot-Setup-0.2.0-x64.exe"
+                "name": "Frem-Setup-0.2.0-x64.exe",
+                "browser_download_url": "https://github.com/org/repo/releases/download/v0.2.0/Frem-Setup-0.2.0-x64.exe"
             }),
             serde_json::json!({
-                "name": "LocalShot-Setup-0.2.0-x64.exe.minisig",
-                "browser_download_url": "https://github.com/org/repo/releases/download/v0.2.0/LocalShot-Setup-0.2.0-x64.exe.minisig"
+                "name": "Frem-Setup-0.2.0-x64.exe.minisig",
+                "browser_download_url": "https://github.com/org/repo/releases/download/v0.2.0/Frem-Setup-0.2.0-x64.exe.minisig"
             }),
         ];
 
         let selected = select_release_assets(&assets, "v0.2.0").expect("exact assets must match");
         assert_eq!(
             selected.0,
-            "https://github.com/org/repo/releases/download/v0.2.0/LocalShot-Setup-0.2.0-x64.exe"
+            "https://github.com/org/repo/releases/download/v0.2.0/Frem-Setup-0.2.0-x64.exe"
         );
         assert_eq!(
             selected.1,
-            "https://github.com/org/repo/releases/download/v0.2.0/LocalShot-Setup-0.2.0-x64.exe.minisig"
+            "https://github.com/org/repo/releases/download/v0.2.0/Frem-Setup-0.2.0-x64.exe.minisig"
         );
 
         // Missing .minisig must be rejected
@@ -891,7 +891,7 @@ mod tests {
     #[test]
     fn test_host_allowlist_and_https() {
         assert!(validate_download_url(
-            "https://github.com/abdurashid-juraev/Localshot/releases/download/v0.2.0/LocalShot-Setup-0.2.0-x64.exe",
+            "https://github.com/abdurashid-juraev/frem/releases/download/v0.2.0/Frem-Setup-0.2.0-x64.exe",
             ALLOWED_DOWNLOAD_HOSTS
         )
         .is_ok());
@@ -951,7 +951,7 @@ mod tests {
 
         // Tampered payload in file fails
         let tmp_dir =
-            std::env::temp_dir().join(format!("localshot_upd_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("frem_upd_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
         let valid_file = tmp_dir.join("valid.bin");
         let tampered_file = tmp_dir.join("tampered.bin");
@@ -970,7 +970,7 @@ mod tests {
     fn test_random_update_filename_is_unpredictable() {
         let a = random_update_filename();
         let b = random_update_filename();
-        assert!(a.starts_with("localshot-update-"));
+        assert!(a.starts_with("frem-update-"));
         assert!(a.ends_with(".exe"));
         assert_ne!(a, b);
     }

@@ -1,6 +1,6 @@
 //! CLI argument parsing and detached daemon launch helpers.
 
-use localshot::daemon::{self, IpcCommand};
+use frem::daemon::{self, IpcCommand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliAction {
@@ -66,7 +66,7 @@ pub fn spawn_detached_daemon_and_send(cmd: IpcCommand) -> Result<(), String> {
 
     command
         .spawn()
-        .map_err(|e| format!("Failed to start LocalShot daemon: {}", e))?;
+        .map_err(|e| format!("Failed to start Frem daemon: {}", e))?;
 
     for _ in 0..40 {
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -75,7 +75,7 @@ pub fn spawn_detached_daemon_and_send(cmd: IpcCommand) -> Result<(), String> {
         }
     }
 
-    Err("Timed out waiting for LocalShot daemon IPC socket".to_string())
+    Err("Timed out waiting for Frem daemon IPC socket".to_string())
 }
 
 #[cfg(test)]

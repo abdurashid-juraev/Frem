@@ -1,7 +1,7 @@
 //! Coordinate conversion module.
 //!
 //! Centralizes ALL conversions between Slint logical pixels and frame physical pixels.
-//! In LocalShot, ALL internal state (selection bounds, annotations, canvas dimensions)
+//! In Frem, ALL internal state (selection bounds, annotations, canvas dimensions)
 //! lives strictly in PHYSICAL pixels of the captured desktop frame. Slint UI events and
 //! properties represent logical pixels.
 //!

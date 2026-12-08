@@ -1,21 +1,21 @@
-$installDir = Join-Path $env:LOCALAPPDATA "LocalShot"
-$desktopLnk = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Desktop)) "LocalShot.lnk"
-$startMenuLnk = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Programs)) "LocalShot.lnk"
+$installDir = Join-Path $env:LOCALAPPDATA "Frem"
+$desktopLnk = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Desktop)) "Frem.lnk"
+$startMenuLnk = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Programs)) "Frem.lnk"
 
-Write-Host "LocalShot tizimdan o'chirilmoqda..." -ForegroundColor Yellow
+Write-Host "Frem tizimdan o'chirilmoqda..." -ForegroundColor Yellow
 
 # Stop running daemon gracefully before removing binary files
-$exePath = Join-Path $installDir "localshot.exe"
+$exePath = Join-Path $installDir "frem.exe"
 if (Test-Path $exePath) {
     try { & $exePath --quit | Out-Null } catch {}
     Start-Sleep -Milliseconds 350
 }
-Get-Process -Name "localshot" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name "frem" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
 # Clean unified HKCU autostart registry value if present
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-if (Get-ItemProperty -Path $runKey -Name "LocalShot" -ErrorAction SilentlyContinue) {
-    Remove-ItemProperty -Path $runKey -Name "LocalShot" -ErrorAction SilentlyContinue
+if (Get-ItemProperty -Path $runKey -Name "Frem" -ErrorAction SilentlyContinue) {
+    Remove-ItemProperty -Path $runKey -Name "Frem" -ErrorAction SilentlyContinue
 }
 
 if (Test-Path $desktopLnk) { Remove-Item $desktopLnk -Force }
@@ -29,4 +29,4 @@ if ($userPath -like "*$installDir*") {
     [System.Environment]::SetEnvironmentVariable("Path", $newPath, "User")
 }
 
-Write-Host "LocalShot muvaffaqiyatli o'chirildi (Uninstalled)." -ForegroundColor Green
+Write-Host "Frem muvaffaqiyatli o'chirildi (Uninstalled)." -ForegroundColor Green

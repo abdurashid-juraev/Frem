@@ -36,7 +36,7 @@ fn linux_clipboard_sender() -> &'static mpsc::Sender<LinuxClipboardRequest> {
     LINUX_CLIPBOARD_TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<LinuxClipboardRequest>();
         let _ = std::thread::Builder::new()
-            .name("localshot-clipboard".into())
+            .name("frem-clipboard".into())
             .spawn(move || {
                 // Dedicated long-lived thread owns the arboard::Clipboard instance so
                 // X11/Wayland selection contents survive after the overlay closes.
@@ -107,7 +107,7 @@ pub fn copy_rgba_to_clipboard(image: &RgbaImage) -> Result<(), String> {
         {
             if let Err(e) = publish_windows_png_format(image) {
                 eprintln!(
-                    "LocalShot: Warning - failed to publish PNG clipboard format: {}",
+                    "Frem: Warning - failed to publish PNG clipboard format: {}",
                     e
                 );
             }
@@ -148,7 +148,7 @@ pub fn copy_rgba_oneshot(image: &RgbaImage) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn publish_windows_png_format(image: &RgbaImage) -> Result<(), String> {
-    use localshot::config::encode_png_fast;
+    use frem::config::encode_png_fast;
     use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,

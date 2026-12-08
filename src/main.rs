@@ -10,8 +10,8 @@ use cli::{parse_cli_args, spawn_detached_daemon_and_send, CliAction};
 use clipboard::{ClipboardService, SystemClipboard};
 use image::RgbaImage;
 #[cfg(target_os = "windows")]
-use localshot::windows_platform;
-use localshot::{
+use frem::windows_platform;
+use frem::{
     capture, config, coord,
     daemon::{self, DaemonInitResult, IpcCommand},
     draw::{self, Tool},
@@ -107,7 +107,7 @@ fn sync_overlay(overlay_weak: &slint::Weak<OverlayWindow>, img: &RgbaImage) {
 }
 
 /// Configures the winit backend on Linux so every Slint window advertises
-/// `app_id = "localshot"` / `WM_CLASS = "localshot"` matching `localshot.desktop`,
+/// `app_id = "frem"` / `WM_CLASS = "frem"` matching `frem.desktop`,
 /// preventing GNOME Shell from showing an "Unknown" icon in the taskbar.
 #[cfg(target_os = "linux")]
 fn init_linux_winit_app_id(software_renderer: bool) {
@@ -117,8 +117,8 @@ fn init_linux_winit_app_id(software_renderer: bool) {
     let mut selector = slint::BackendSelector::new()
         .backend_name("winit".into())
         .with_winit_window_attributes_hook(|attrs| {
-            let attrs = WindowAttributesExtWayland::with_name(attrs, "localshot", "localshot");
-            WindowAttributesExtX11::with_name(attrs, "localshot", "localshot")
+            let attrs = WindowAttributesExtWayland::with_name(attrs, "frem", "frem");
+            WindowAttributesExtX11::with_name(attrs, "frem", "frem")
         });
     if software_renderer {
         selector = selector.renderer_name("software".into());
@@ -136,7 +136,7 @@ fn create_overlay_with_fallback() -> Result<OverlayWindow, slint::PlatformError>
         Ok(win) => Ok(win),
         Err(err) => {
             eprintln!(
-                "LocalShot: Default renderer failed ({}), falling back to software renderer.",
+                "Frem: Default renderer failed ({}), falling back to software renderer.",
                 err
             );
             #[cfg(target_os = "linux")]
@@ -163,7 +163,7 @@ fn report_memory_after_dismiss() {
             {
                 let rss_mb = (rss_pages * 4096) as f64 / (1024.0 * 1024.0);
                 eprintln!(
-                    "LocalShot: Dismissed buffers; process RSS = {:.1} MiB",
+                    "Frem: Dismissed buffers; process RSS = {:.1} MiB",
                     rss_mb
                 );
             }
@@ -171,7 +171,7 @@ fn report_memory_after_dismiss() {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        eprintln!("LocalShot: Dismissed and released all image buffers.");
+        eprintln!("Frem: Dismissed and released all image buffers.");
     }
 }
 
@@ -282,7 +282,7 @@ fn position_and_show_overlay(overlay: &OverlayWindow, x: i32, y: i32, width: u32
         // Wayland xdg-toplevel does not support global positioning or always-on-top;
         // show first so the surface maps cleanly, then enter fullscreen and request focus.
         if let Err(e) = overlay.show() {
-            eprintln!("LocalShot: overlay show error: {}", e);
+            eprintln!("Frem: overlay show error: {}", e);
         }
         window.set_fullscreen(true);
         let _ = window.with_winit_window(|w| {
@@ -292,7 +292,7 @@ fn position_and_show_overlay(overlay: &OverlayWindow, x: i32, y: i32, width: u32
         window.set_position(PhysicalPosition::new(x, y));
         window.set_size(PhysicalSize::new(width, height));
         if let Err(e) = overlay.show() {
-            eprintln!("LocalShot: overlay show error: {}", e);
+            eprintln!("Frem: overlay show error: {}", e);
         }
         // Reinforce position post-show to eliminate OS cascading/DWM shadow drift on repeat toggles
         window.set_position(PhysicalPosition::new(x, y));
@@ -371,7 +371,7 @@ fn show_info_notification(title: &str, message: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("notify-send")
-            .args(["-a", "LocalShot", title, message])
+            .args(["-a", "Frem", title, message])
             .spawn();
     }
     #[cfg(target_os = "windows")]
@@ -393,7 +393,7 @@ fn run_guarded<F: FnOnce()>(label: &str, f: F) {
         } else {
             "unknown panic payload"
         };
-        eprintln!("LocalShot: Recovered from panic in {}: {}", label, msg);
+        eprintln!("Frem: Recovered from panic in {}: {}", label, msg);
     }
 }
 
@@ -416,9 +416,9 @@ fn install_panic_hook() {
             location,
             payload
         );
-        eprintln!("LocalShot panic: {}", line.trim_end());
+        eprintln!("Frem panic: {}", line.trim_end());
         if let Some(base) = dirs::cache_dir().or_else(dirs::data_local_dir) {
-            let log_dir = base.join("localshot");
+            let log_dir = base.join("frem");
             if std::fs::create_dir_all(&log_dir).is_ok() {
                 if let Ok(mut file) = std::fs::OpenOptions::new()
                     .create(true)
@@ -442,7 +442,7 @@ fn apply_captured_frame(
     perf_start: std::time::Instant,
     capture_ms: f64,
 ) {
-    let perf_enabled = std::env::var_os("LOCALSHOT_PERF").is_some();
+    let perf_enabled = std::env::var_os("FREM_PERF").is_some();
     let mode = if record_select_mode {
         OverlayMode::RecordSelect
     } else {
@@ -543,7 +543,7 @@ fn trigger_capture_async(
                     sync_selection_to_overlay(&overlay, state);
                 }
                 if let Err(e) = overlay.show() {
-                    eprintln!("LocalShot: overlay focus error: {}", e);
+                    eprintln!("Frem: overlay focus error: {}", e);
                 }
                 #[cfg(target_os = "windows")]
                 windows_platform::setup_overlay_window(overlay.window());
@@ -581,7 +581,7 @@ fn trigger_capture_async(
                     }
                     Err(e) => {
                         show_error_dialog(
-                            "LocalShot — Capture Failed",
+                            "Frem — Capture Failed",
                             &format!("Could not capture screen:\n{}", e),
                         );
                     }
@@ -616,7 +616,7 @@ fn perform_capture(
         }
         Err(e) => {
             show_error_dialog(
-                "LocalShot — Capture Failed",
+                "Frem — Capture Failed",
                 &format!("Could not capture screen:\n{}", e),
             );
             false
@@ -643,13 +643,13 @@ fn perform_full_capture() {
             match (copy_res, save_res) {
                 (Ok(()), Ok(path)) => {
                     show_info_notification(
-                        "LocalShot — Full Screen Captured",
+                        "Frem — Full Screen Captured",
                         &format!("Copied to clipboard and saved to {}", path.display()),
                     );
                 }
                 (Err(ce), Ok(path)) => {
                     show_error_dialog(
-                        "LocalShot — Partial Capture Warning",
+                        "Frem — Partial Capture Warning",
                         &format!(
                             "Saved to {}, but failed to copy to clipboard:\n{}",
                             path.display(),
@@ -659,13 +659,13 @@ fn perform_full_capture() {
                 }
                 (Ok(()), Err(se)) => {
                     show_error_dialog(
-                        "LocalShot — Partial Capture Warning",
+                        "Frem — Partial Capture Warning",
                         &format!("Copied to clipboard, but failed to save file:\n{}", se),
                     );
                 }
                 (Err(ce), Err(se)) => {
                     show_error_dialog(
-                        "LocalShot — Full Capture Failed",
+                        "Frem — Full Capture Failed",
                         &format!("Clipboard error: {}\nSave error: {}", ce, se),
                     );
                 }
@@ -673,7 +673,7 @@ fn perform_full_capture() {
         }
         Err(e) => {
             show_error_dialog(
-                "LocalShot — Full Capture Failed",
+                "Frem — Full Capture Failed",
                 &format!("Could not capture screen:\n{}", e),
             );
         }
@@ -688,7 +688,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(target_os = "linux")]
     if std::env::var("WAYLAND_APP_ID").is_err() {
-        std::env::set_var("WAYLAND_APP_ID", "localshot");
+        std::env::set_var("WAYLAND_APP_ID", "frem");
     }
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -708,50 +708,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         CliAction::Quit => {
             match daemon::send_ipc_command(IpcCommand::Quit) {
-                Ok(_) => println!("LocalShot daemon signaled to quit."),
-                Err(e) => println!("LocalShot daemon is not running ({}).", e),
+                Ok(_) => println!("Frem daemon signaled to quit."),
+                Err(e) => println!("Frem daemon is not running ({}).", e),
             }
             return Ok(());
         }
         CliAction::Area => {
             if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::CaptureArea) {
-                show_error_dialog("LocalShot — Daemon Error", &e);
+                show_error_dialog("Frem — Daemon Error", &e);
             }
             return Ok(());
         }
         CliAction::Full => {
             if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::CaptureFull) {
-                show_error_dialog("LocalShot — Daemon Error", &e);
+                show_error_dialog("Frem — Daemon Error", &e);
             }
             return Ok(());
         }
         CliAction::RecordArea => {
             if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::RecordArea) {
-                show_error_dialog("LocalShot — Daemon Error", &e);
+                show_error_dialog("Frem — Daemon Error", &e);
             }
             return Ok(());
         }
         CliAction::RecordFull => {
             if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::RecordFull) {
-                show_error_dialog("LocalShot — Daemon Error", &e);
+                show_error_dialog("Frem — Daemon Error", &e);
             }
             return Ok(());
         }
         CliAction::RecordPause => {
             if let Err(e) = daemon::send_ipc_command(IpcCommand::RecordPause) {
-                eprintln!("LocalShot: Cannot pause recording ({}).", e);
+                eprintln!("Frem: Cannot pause recording ({}).", e);
             }
             return Ok(());
         }
         CliAction::RecordStop => {
             if let Err(e) = daemon::send_ipc_command(IpcCommand::RecordStop) {
-                eprintln!("LocalShot: Cannot stop recording ({}).", e);
+                eprintln!("Frem: Cannot stop recording ({}).", e);
             }
             return Ok(());
         }
         CliAction::RecordCancel => {
             if let Err(e) = daemon::send_ipc_command(IpcCommand::RecordCancel) {
-                eprintln!("LocalShot: Cannot cancel recording ({}).", e);
+                eprintln!("Frem: Cannot cancel recording ({}).", e);
             }
             return Ok(());
         }
@@ -763,7 +763,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         && daemon::check_or_signal_existing_instance(IpcCommand::Ping)
             == DaemonInitResult::AlreadyRunningSignaled
     {
-        println!("LocalShot daemon is already running.");
+        println!("Frem daemon is already running.");
         return Ok(());
     }
 
@@ -947,7 +947,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             ) {
                                                 Ok(()) => {
                                                     show_info_notification(
-                                                        "LocalShot — Recording Saved",
+                                                        "Frem — Recording Saved",
                                                         &format!(
                                                             "Saved {} ({}, {} frames)",
                                                             target_path.display(),
@@ -960,7 +960,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 }
                                                 Err(e) => {
                                                     show_error_dialog(
-                                                    "LocalShot — Save Recording Failed",
+                                                    "Frem — Save Recording Failed",
                                                     &format!(
                                                         "{}\n\nTemporary recording preserved at:\n{}",
                                                         e,
@@ -978,7 +978,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             ) {
                                                 Ok(fallback_path) => {
                                                     show_info_notification(
-                                                        "LocalShot — Recording Auto-Saved",
+                                                        "Frem — Recording Auto-Saved",
                                                         &format!(
                                                             "Save dialog canceled; saved to {}",
                                                             fallback_path.display()
@@ -1014,7 +1014,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         match move_res {
                                             Ok(target_path) => {
                                                 show_info_notification(
-                                                    "LocalShot — Recording Saved",
+                                                    "Frem — Recording Saved",
                                                     &format!(
                                                         "Saved {} ({}, {} frames)",
                                                         target_path.display(),
@@ -1028,7 +1028,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             Err(e) => {
                                                 // Keep temp_path intact so user never loses their recording.
                                                 show_error_dialog(
-                                                    "LocalShot — Save Recording Failed",
+                                                    "Frem — Save Recording Failed",
                                                     &format!(
                                                     "{}\n\nTemporary recording preserved at:\n{}",
                                                     e,
@@ -1050,7 +1050,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let _ = slint::invoke_from_event_loop(move || {
                                 destroy_ui_err();
                                 daemon::set_recording_active(false);
-                                show_error_dialog("LocalShot — Recording Failed", &e);
+                                show_error_dialog("Frem — Recording Failed", &e);
                                 if is_oneshot || quit_after_save_err.load(Ordering::SeqCst) {
                                     let _ = slint::quit_event_loop();
                                 }
@@ -1316,7 +1316,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         Ok(b) => b,
                                         Err(e) => {
                                             eprintln!(
-                                                "LocalShot: RecordingBar creation failed: {}",
+                                                "Frem: RecordingBar creation failed: {}",
                                                 e
                                             );
                                             return;
@@ -1455,7 +1455,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     bar.window()
                                         .set_position(PhysicalPosition::new(bar_x, bar_y));
                                     if let Err(e) = bar.show() {
-                                        eprintln!("LocalShot: recording bar show error: {}", e);
+                                        eprintln!("Frem: recording bar show error: {}", e);
                                     }
                                     // Re-read scale_factor after moving to target monitor for mixed-DPI accuracy.
                                     let real_scale = bar.window().scale_factor().max(1.0);
@@ -1569,7 +1569,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             if ctrl_t.frame_count() > 0 {
                                                 // Salvage all frames recorded before the interruption.
                                                 show_info_notification(
-                                                    "LocalShot — Recording Interrupted",
+                                                    "Frem — Recording Interrupted",
                                                     &format!(
                                                         "Capture interrupted ({}); saving recorded video...",
                                                         err
@@ -1585,7 +1585,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     });
                                                 }
                                                 show_error_dialog(
-                                                    "LocalShot — Recording Interrupted",
+                                                    "Frem — Recording Interrupted",
                                                     &err,
                                                 );
                                                 if is_oneshot {
@@ -1639,7 +1639,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Err(e) => {
                         daemon::set_recording_active(false);
                         let _ = slint::invoke_from_event_loop(move || {
-                            show_error_dialog("LocalShot — Recording Failed", &e);
+                            show_error_dialog("Frem — Recording Failed", &e);
                             if is_oneshot {
                                 let _ = slint::quit_event_loop();
                             }
@@ -1775,7 +1775,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         match recorder::active_monitor_region() {
                             Ok(region) => start_rec(region, None),
-                            Err(e) => show_error_dialog("LocalShot — Recording Failed", &e),
+                            Err(e) => show_error_dialog("Frem — Recording Failed", &e),
                         }
                     });
                 });
@@ -1901,7 +1901,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(()) => dismiss(),
                     Err(e) => {
                         show_error_dialog(
-                            "LocalShot — Copy Failed",
+                            "Frem — Copy Failed",
                             &format!("Could not copy image to clipboard:\n{}", e),
                         );
                     }
@@ -1957,7 +1957,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cropped.as_mut().zeroize();
                         if let Err(e) = save_res {
                             show_error_dialog(
-                                "LocalShot — Save Failed",
+                                "Frem — Save Failed",
                                 &format!(
                                     "Could not save screenshot to {}:\n{}",
                                     target_path.display(),
@@ -2788,12 +2788,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if is_oneshot {
         if !perform_capture(&overlay, &state_lock, false) {
             eprintln!(
-                "LocalShot: Could not capture screen, aborting without opening blank window."
+                "Frem: Could not capture screen, aborting without opening blank window."
             );
             return Ok(());
         }
     } else {
-        println!("LocalShot: Running silently in daemon mode.");
+        println!("Frem: Running silently in daemon mode.");
     }
 
     // Keep daemon alive on both Windows and Linux until explicit Quit.
