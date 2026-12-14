@@ -8,7 +8,6 @@ mod keyboard;
 
 use cli::{parse_cli_args, spawn_detached_daemon_and_send, CliAction};
 use clipboard::{ClipboardService, SystemClipboard};
-use image::RgbaImage;
 #[cfg(target_os = "windows")]
 use frem::windows_platform;
 use frem::{
@@ -25,6 +24,7 @@ use frem::{
     state::{AppState, SelectionRect},
     updater,
 };
+use image::RgbaImage;
 use parking_lot::Mutex;
 use rfd::{MessageButtons, MessageDialog, MessageLevel};
 use slint::winit_030::WinitWindowAccessor;
@@ -162,10 +162,7 @@ fn report_memory_after_dismiss() {
                 .and_then(|s| s.parse::<u64>().ok())
             {
                 let rss_mb = (rss_pages * 4096) as f64 / (1024.0 * 1024.0);
-                eprintln!(
-                    "Frem: Dismissed buffers; process RSS = {:.1} MiB",
-                    rss_mb
-                );
+                eprintln!("Frem: Dismissed buffers; process RSS = {:.1} MiB", rss_mb);
             }
         }
     }
@@ -339,9 +336,8 @@ fn capture_raw_with_retry() -> Result<capture::RawCapturedFrame, capture::Captur
         &[220]
     };
 
-    let mut last_err = capture::CaptureError::BackendUnavailable(
-        "Screen capture did not execute.".to_string(),
-    );
+    let mut last_err =
+        capture::CaptureError::BackendUnavailable("Screen capture did not execute.".to_string());
     for attempt in 0..=backoffs.len() {
         match capture::capture_raw_screen() {
             Ok(raw) => return Ok(raw),
@@ -1325,10 +1321,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let bar = match RecordingBar::new() {
                                         Ok(b) => b,
                                         Err(e) => {
-                                            eprintln!(
-                                                "Frem: RecordingBar creation failed: {}",
-                                                e
-                                            );
+                                            eprintln!("Frem: RecordingBar creation failed: {}", e);
                                             return;
                                         }
                                     };
@@ -1441,27 +1434,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let bar_w_phys = (320.0 * scale).round() as u32;
                                     let bar_h_phys = (48.0 * scale).round() as u32;
                                     let margin_phys = (12.0 * scale).round() as i32;
-                                    let (bar_x, bar_y) = if let Some((sx, sy, sw, sh)) = screen_bounds
-                                    {
-                                        geometry::compute_recording_bar_position(
-                                            sx,
-                                            sy,
-                                            sw,
-                                            sh,
-                                            region.x,
-                                            region.y,
-                                            region.width,
-                                            region.height,
-                                            bar_w_phys,
-                                            bar_h_phys,
-                                            margin_phys,
-                                        )
-                                    } else {
-                                        let bx = region.x
-                                            + ((region.width as i32) - (bar_w_phys as i32)) / 2;
-                                        let by = region.y + margin_phys;
-                                        (bx, by)
-                                    };
+                                    let (bar_x, bar_y) =
+                                        if let Some((sx, sy, sw, sh)) = screen_bounds {
+                                            geometry::compute_recording_bar_position(
+                                                sx,
+                                                sy,
+                                                sw,
+                                                sh,
+                                                region.x,
+                                                region.y,
+                                                region.width,
+                                                region.height,
+                                                bar_w_phys,
+                                                bar_h_phys,
+                                                margin_phys,
+                                            )
+                                        } else {
+                                            let bx = region.x
+                                                + ((region.width as i32) - (bar_w_phys as i32)) / 2;
+                                            let by = region.y + margin_phys;
+                                            (bx, by)
+                                        };
                                     bar.window()
                                         .set_position(PhysicalPosition::new(bar_x, bar_y));
                                     if let Err(e) = bar.show() {
@@ -1473,26 +1466,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let bw_p = (320.0 * real_scale).round() as u32;
                                         let bh_p = (48.0 * real_scale).round() as u32;
                                         let m_p = (12.0 * real_scale).round() as i32;
-                                        let (rx, ry) =
-                                            if let Some((sx, sy, sw, sh)) = screen_bounds {
-                                                geometry::compute_recording_bar_position(
-                                                    sx,
-                                                    sy,
-                                                    sw,
-                                                    sh,
-                                                    region.x,
-                                                    region.y,
-                                                    region.width,
-                                                    region.height,
-                                                    bw_p,
-                                                    bh_p,
-                                                    m_p,
-                                                )
-                                            } else {
-                                                let bx = region.x
-                                                    + ((region.width as i32) - (bw_p as i32)) / 2;
-                                                (bx, region.y + m_p)
-                                            };
+                                        let (rx, ry) = if let Some((sx, sy, sw, sh)) = screen_bounds
+                                        {
+                                            geometry::compute_recording_bar_position(
+                                                sx,
+                                                sy,
+                                                sw,
+                                                sh,
+                                                region.x,
+                                                region.y,
+                                                region.width,
+                                                region.height,
+                                                bw_p,
+                                                bh_p,
+                                                m_p,
+                                            )
+                                        } else {
+                                            let bx = region.x
+                                                + ((region.width as i32) - (bw_p as i32)) / 2;
+                                            (bx, region.y + m_p)
+                                        };
                                         bar.window().set_position(PhysicalPosition::new(rx, ry));
                                     }
                                     let _ = bar.window().with_winit_window(|w| {
@@ -2797,9 +2790,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if is_oneshot {
         if !perform_capture(&overlay, &state_lock, false) {
-            eprintln!(
-                "Frem: Could not capture screen, aborting without opening blank window."
-            );
+            eprintln!("Frem: Could not capture screen, aborting without opening blank window.");
             return Ok(());
         }
     } else {

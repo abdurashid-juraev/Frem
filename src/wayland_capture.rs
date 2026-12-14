@@ -203,7 +203,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ScreencopyState {
                 "wl_output" => {
                     let idx = state.outputs.len();
                     let bound_ver = version.min(4);
-                    let output = registry.bind::<wl_output::WlOutput, _, _>(name, bound_ver, qh, idx);
+                    let output =
+                        registry.bind::<wl_output::WlOutput, _, _>(name, bound_ver, qh, idx);
                     state.outputs.push(WlOutputInfo {
                         output,
                         x: 0,
@@ -468,7 +469,8 @@ fn select_wl_output_index(outputs: &[WlOutputInfo], cursor: Option<(i32, i32)>) 
             if o.width > 0 && o.height > 0 {
                 let logical_w = o.width / o.scale.max(1);
                 let logical_h = o.height / o.scale.max(1);
-                let in_physical = cx >= o.x && cy >= o.y && cx < o.x + o.width && cy < o.y + o.height;
+                let in_physical =
+                    cx >= o.x && cy >= o.y && cx < o.x + o.width && cy < o.y + o.height;
                 let in_logical =
                     cx >= o.x && cy >= o.y && cx < o.x + logical_w && cy < o.y + logical_h;
                 if in_physical || in_logical {

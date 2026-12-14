@@ -603,8 +603,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        let tmp_dir =
-            std::env::temp_dir().join(format!("frem_cfg_test_{}", std::process::id()));
+        let tmp_dir = std::env::temp_dir().join(format!("frem_cfg_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         let p1 = save_image_unique_in_dir(&img, &tmp_dir, "shot.png").unwrap();
         let p2 = save_image_unique_in_dir(&img, &tmp_dir, "shot.png").unwrap();

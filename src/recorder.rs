@@ -1671,8 +1671,7 @@ mod tests {
 
     #[test]
     fn test_end_to_end_openh264_mp4_recording_2stage_pipeline() {
-        let tmp =
-            std::env::temp_dir().join(format!("frem_e2e_rec_{}.mp4", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("frem_e2e_rec_{}.mp4", std::process::id()));
         let _ = fs::remove_file(&tmp);
 
         let ctrl = RecorderController::new();
@@ -1721,8 +1720,7 @@ mod tests {
 
     #[test]
     fn test_cancel_removes_temp_file_and_resets_idle() {
-        let tmp =
-            std::env::temp_dir().join(format!("frem_cancel_rec_{}.mp4", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("frem_cancel_rec_{}.mp4", std::process::id()));
         let _ = fs::remove_file(&tmp);
 
         let ctrl = RecorderController::new();

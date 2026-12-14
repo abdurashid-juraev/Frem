@@ -34,8 +34,7 @@ mod win_impl {
         WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect,
-        PAINTSTRUCT,
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,
     };
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -58,13 +57,13 @@ mod win_impl {
         GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, LoadCursorW,
         PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
         SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, GWL_EXSTYLE, GWLP_USERDATA, HWND_MESSAGE, HWND_TOPMOST,
+        ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HWND_MESSAGE, HWND_TOPMOST,
         IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE,
-        WM_APP, WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-        WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR,
-        WM_XBUTTONDOWN, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WDA_EXCLUDEFROMCAPTURE, WM_APP,
+        WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
+        WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_SETCURSOR, WM_XBUTTONDOWN, WNDCLASSW,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
@@ -660,10 +659,8 @@ mod win_impl {
                         });
 
                         if dim_outside {
-                            let ex_curtain = WS_EX_LAYERED
-                                | WS_EX_TOOLWINDOW
-                                | WS_EX_NOACTIVATE
-                                | WS_EX_TOPMOST;
+                            let ex_curtain =
+                                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
                             for (rx, ry, rw, rh) in curtain_rects {
                                 if rw == 0 || rh == 0 {
                                     continue;

@@ -85,10 +85,7 @@ impl CaptureError {
                 )
             }
             Self::BackendUnavailable(detail) => {
-                format!(
-                    "No working screen capture backend succeeded.\n{}",
-                    detail
-                )
+                format!("No working screen capture backend succeeded.\n{}", detail)
             }
         }
     }
@@ -237,8 +234,9 @@ pub fn capture_raw_screen() -> Result<RawCapturedFrame, CaptureError> {
 fn capture_xcap_screen() -> Result<RawCapturedFrame, CaptureError> {
     use xcap::Monitor;
 
-    let monitors = Monitor::all()
-        .map_err(|e| CaptureError::BackendUnavailable(format!("Monitor enumeration failed: {}", e)))?;
+    let monitors = Monitor::all().map_err(|e| {
+        CaptureError::BackendUnavailable(format!("Monitor enumeration failed: {}", e))
+    })?;
     if monitors.is_empty() {
         return Err(CaptureError::BackendUnavailable(
             "No monitor detected on system for screen capture.".to_string(),

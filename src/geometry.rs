@@ -423,7 +423,12 @@ mod tests {
                 && bx + bw as i32 > hole.0
                 && by < hole.1 + hole.3 as i32
                 && by + bh as i32 > hole.1;
-            assert!(!overlaps, "Border rect {:?} overlapped hole {:?}", (bx, by, bw, bh), hole);
+            assert!(
+                !overlaps,
+                "Border rect {:?} overlapped hole {:?}",
+                (bx, by, bw, bh),
+                hole
+            );
         }
 
         // Hole touching top-left edge (0, 0): top & left strips omitted, never pushed inside

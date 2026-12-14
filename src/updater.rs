@@ -950,8 +950,7 @@ mod tests {
         assert!(verify_minisign_bytes(TEST_MINISIGN_PUBKEY, b"test", sig_text).is_ok());
 
         // Tampered payload in file fails
-        let tmp_dir =
-            std::env::temp_dir().join(format!("frem_upd_test_{}", std::process::id()));
+        let tmp_dir = std::env::temp_dir().join(format!("frem_upd_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&tmp_dir);
         let valid_file = tmp_dir.join("valid.bin");
         let tampered_file = tmp_dir.join("tampered.bin");

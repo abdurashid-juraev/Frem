@@ -106,10 +106,7 @@ impl FrameCapturer for HybridWinRegionCapturer {
                 Ok(()) => Ok(()),
                 Err(err) => {
                     self.dxgi_failures += 1;
-                    eprintln!(
-                        "Frem: DXGI capture error ({}); falling back to GDI.",
-                        err
-                    );
+                    eprintln!("Frem: DXGI capture error ({}); falling back to GDI.", err);
                     self.backend = ActiveBackend::Uninitialized;
                     self.ensure_backend()?;
                     match &mut self.backend {
@@ -995,7 +992,8 @@ fn capture_dxgi_still(mon: MonitorRect) -> Result<RawCapturedFrame, CaptureError
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_res = None;
 
-        let acquire_res = unsafe { duplication.AcquireNextFrame(50, &mut frame_info, &mut desktop_res) };
+        let acquire_res =
+            unsafe { duplication.AcquireNextFrame(50, &mut frame_info, &mut desktop_res) };
         match acquire_res {
             Ok(()) => {
                 // If this is an empty metadata-only frame and we still have attempts left,
@@ -1112,8 +1110,8 @@ fn capture_dxgi_still(mon: MonitorRect) -> Result<RawCapturedFrame, CaptureError
 
                     unsafe { context.Unmap(&staging, 0) };
 
-                    let raw_image = RgbaImage::from_raw(mon.width, mon.height, rgba)
-                        .ok_or_else(|| {
+                    let raw_image =
+                        RgbaImage::from_raw(mon.width, mon.height, rgba).ok_or_else(|| {
                             CaptureError::Transient(
                                 "Failed constructing RGBA image from DXGI staging texture."
                                     .to_string(),
@@ -1186,9 +1184,12 @@ pub fn capture_windows_still_screen() -> Result<RawCapturedFrame, CaptureError> 
                     // accept the GDI frame so genuinely dark/black desktops are not blocked.
                     CaptureError::BackendUnavailable(_) => Ok(gdi_frame),
                     // DXGI explicitly reported permission/UAC/session block while GDI was black.
-                    CaptureError::PermissionDenied(msg) => Err(CaptureError::ProtectedOrBlackFrame(
-                        format!("GDI captured black frame and DXGI denied access: {}", msg),
-                    )),
+                    CaptureError::PermissionDenied(msg) => {
+                        Err(CaptureError::ProtectedOrBlackFrame(format!(
+                            "GDI captured black frame and DXGI denied access: {}",
+                            msg
+                        )))
+                    }
                     other => Err(CaptureError::ProtectedOrBlackFrame(format!(
                         "GDI captured black frame and DXGI fallback failed: {}",
                         other

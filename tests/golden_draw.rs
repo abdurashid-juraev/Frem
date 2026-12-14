@@ -1,5 +1,5 @@
-use image::{Rgba, RgbaImage};
 use frem::draw::Annotation;
+use image::{Rgba, RgbaImage};
 use std::path::Path;
 
 fn make_solid_canvas(w: u32, h: u32, color: [u8; 4]) -> RgbaImage {

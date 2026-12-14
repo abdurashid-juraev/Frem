@@ -56,18 +56,18 @@ impl CurtainVisualState {
     #[inline]
     pub const fn dim_alpha(self) -> u8 {
         match self {
-            Self::Recording => 0x99,                      // ~60%
-            Self::Paused | Self::ConfirmCancel => 0x40,   // ~25%
-            Self::Finalizing => 0x55,                     // ~33%
+            Self::Recording => 0x99,                    // ~60%
+            Self::Paused | Self::ConfirmCancel => 0x40, // ~25%
+            Self::Finalizing => 0x55,                   // ~33%
         }
     }
 
     #[inline]
     pub const fn border_rgb(self) -> (u8, u8, u8) {
         match self {
-            Self::Recording => (0xEF, 0x44, 0x44),                      // #ef4444
-            Self::Paused | Self::ConfirmCancel => (0xF5, 0x9E, 0x0B),   // #f59e0b
-            Self::Finalizing => (0x64, 0x74, 0x8B),                     // #64748b
+            Self::Recording => (0xEF, 0x44, 0x44), // #ef4444
+            Self::Paused | Self::ConfirmCancel => (0xF5, 0x9E, 0x0B), // #f59e0b
+            Self::Finalizing => (0x64, 0x74, 0x8B), // #64748b
         }
     }
 
@@ -316,7 +316,13 @@ pub fn render_recording_bar_bgra(
             width: 1.5,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&bg_path, &border_paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(
+            &bg_path,
+            &border_paint,
+            &stroke,
+            Transform::identity(),
+            None,
+        );
     }
 
     // 2. Inline Confirm Cancel layout: ● Cancel?  [Save] [Delete] [Back]
@@ -325,9 +331,22 @@ pub fn render_recording_bar_bgra(
             let mut paint = Paint::default();
             paint.set_color_rgba8(0xF5, 0x9E, 0x0B, 0xFF);
             paint.anti_alias = true;
-            pixmap.fill_path(&dot_path, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &dot_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
-        draw_text_on_pixmap(&mut pixmap, "Cancel?", 27.0, 28.0, 13.0, [0xFB, 0xBF, 0x24, 0xFF]);
+        draw_text_on_pixmap(
+            &mut pixmap,
+            "Cancel?",
+            27.0,
+            28.0,
+            13.0,
+            [0xFB, 0xBF, 0x24, 0xFF],
+        );
 
         // Save button (112..170, 8..38)
         if let Some(p) = rounded_rect_path(112.0, 8.0, 58.0, 30.0, 6.0) {
@@ -450,7 +469,14 @@ pub fn render_recording_bar_bgra(
 
     // 3. Elapsed time / Saving... text
     let label = if is_finalizing { "Saving..." } else { elapsed };
-    draw_text_on_pixmap(&mut pixmap, label, 30.0, 28.0, 14.5, [0xF8, 0xFA, 0xFC, 0xFF]);
+    draw_text_on_pixmap(
+        &mut pixmap,
+        label,
+        30.0,
+        28.0,
+        14.5,
+        [0xF8, 0xFA, 0xFC, 0xFF],
+    );
 
     // 4. FPS badge pill
     let fps_w = (measure_text_width(fps_text, 10.5) + 12.0).clamp(42.0, 62.0);
@@ -504,7 +530,13 @@ pub fn render_recording_bar_bgra(
         };
         paint.set_color_rgba8(bg_col.0, bg_col.1, bg_col.2, bg_col.3);
         paint.anti_alias = true;
-        pixmap.fill_path(&p_path, &paint, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &p_path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
 
         let mut bp = Paint::default();
         if is_paused {
@@ -569,7 +601,13 @@ pub fn render_recording_bar_bgra(
         };
         paint.set_color_rgba8(bg_col.0, bg_col.1, bg_col.2, bg_col.3);
         paint.anti_alias = true;
-        pixmap.fill_path(&s_path, &paint, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &s_path,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
     let stop_lbl = if is_finalizing { "..." } else { "Stop" };
     let stop_tw = measure_text_width(stop_lbl, 12.5);
@@ -593,7 +631,13 @@ pub fn render_recording_bar_bgra(
             };
             paint.set_color_rgba8(0xEF, 0x44, 0x44, a);
             paint.anti_alias = true;
-            pixmap.fill_path(&c_path, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &c_path,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
     }
     {
@@ -713,13 +757,9 @@ impl RecordingCurtain {
                     }
                 }
                 // Tier 2: GNOME Wayland (Mutter) XWayland XShape ARGB curtain + stacked control bar
-                if let Some(x11) = linux_x11::X11RecordingCurtain::spawn(
-                    geom,
-                    dim_outside,
-                    fps,
-                    true,
-                    callbacks,
-                ) {
+                if let Some(x11) =
+                    linux_x11::X11RecordingCurtain::spawn(geom, dim_outside, fps, true, callbacks)
+                {
                     return Some(Self {
                         inner: CurtainInner::LinuxX11(x11),
                     });
@@ -877,7 +917,15 @@ mod linux_wl {
             let thread = std::thread::Builder::new()
                 .name("frem-wl-curtain".into())
                 .spawn(move || {
-                    run_layer_shell_thread(geom, dim_outside, fps, callbacks, shared_bg, quit_bg, tx);
+                    run_layer_shell_thread(
+                        geom,
+                        dim_outside,
+                        fps,
+                        callbacks,
+                        shared_bg,
+                        quit_bg,
+                        tx,
+                    );
                 })
                 .ok()?;
 
@@ -1402,7 +1450,9 @@ mod linux_wl {
         }
         let border_col = visual.border_argb32();
         for &(bx, by, bw, bh) in border_rects {
-            fill_bgra_rect(&mut bgra, w as usize, h as usize, bx, by, bw, bh, border_col);
+            fill_bgra_rect(
+                &mut bgra, w as usize, h as usize, bx, by, bw, bh, border_col,
+            );
         }
 
         let region = compositor.create_region(qh, ());
@@ -1651,7 +1701,14 @@ mod linux_wl {
             };
             wl.visual_state = visual;
             if curtain_dirty {
-                draw_curtain_surface(&mut wl, &qh, &curtain_rects, &border_rects, dim_outside, visual);
+                draw_curtain_surface(
+                    &mut wl,
+                    &qh,
+                    &curtain_rects,
+                    &border_rects,
+                    dim_outside,
+                    visual,
+                );
             }
             if bar_dirty || wl.bar_needs_redraw {
                 wl.bar_needs_redraw = false;
@@ -1805,7 +1862,11 @@ mod linux_x11 {
             if let Ok((conn, _)) = xcb::Connection::connect(None) {
                 let win: x::Window = xcb::XidNew::new(self.wakeup_win);
                 let atom: x::Atom = xcb::XidNew::new(self.wakeup_atom);
-                let ev = x::ClientMessageEvent::new(win, atom, x::ClientMessageData::Data32([1, 0, 0, 0, 0]));
+                let ev = x::ClientMessageEvent::new(
+                    win,
+                    atom,
+                    x::ClientMessageData::Data32([1, 0, 0, 0, 0]),
+                );
                 let _ = conn.send_request(&x::SendEvent {
                     propagate: false,
                     destination: x::SendEventDest::Window(win),
@@ -1950,8 +2011,7 @@ mod linux_x11 {
             let _ = conn.send_request(&x::SendEvent {
                 propagate: false,
                 destination: x::SendEventDest::Window(root),
-                event_mask: x::EventMask::SUBSTRUCTURE_NOTIFY
-                    | x::EventMask::SUBSTRUCTURE_REDIRECT,
+                event_mask: x::EventMask::SUBSTRUCTURE_NOTIFY | x::EventMask::SUBSTRUCTURE_REDIRECT,
                 event: &ev,
             });
         }
@@ -2020,12 +2080,11 @@ mod linux_x11 {
         } else {
             border_rects
         };
-        let input: &[(i32, i32, u32, u32)] =
-            if effective_dim && visual.blocks_outside_clicks() {
-                curtain_rects
-            } else {
-                &[]
-            };
+        let input: &[(i32, i32, u32, u32)] = if effective_dim && visual.blocks_outside_clicks() {
+            curtain_rects
+        } else {
+            &[]
+        };
         let _ = linux_desktop::apply_x11_window_shape_split(conn, win, bounding, input);
         let _ = conn.flush();
     }
@@ -2083,33 +2142,36 @@ mod linux_x11 {
         let root_w = u32::from(screen.width_in_pixels());
         let root_h = u32::from(screen.height_in_pixels());
 
-        let (win_x, win_y, win_w, win_h, hole_x, hole_y, hole_w, hole_h) =
-            if own_bar && (root_w != geom.monitor_w || root_h != geom.monitor_h) && root_w > 0 && root_h > 0 {
-                // Under XWayland with HiDPI scaling, root dimensions may be logical while the
-                // screenshot coordinates were physical: scale conservatively outward.
-                let (hx, hy, hw, hh) = geometry::scale_hole_to_surface_bounds(
-                    geom.monitor_w,
-                    geom.monitor_h,
-                    root_w,
-                    root_h,
-                    geom.hole_x,
-                    geom.hole_y,
-                    geom.hole_w,
-                    geom.hole_h,
-                );
-                (0, 0, root_w, root_h, hx, hy, hw, hh)
-            } else {
-                (
-                    geom.monitor_x,
-                    geom.monitor_y,
-                    geom.monitor_w,
-                    geom.monitor_h,
-                    geom.hole_x,
-                    geom.hole_y,
-                    geom.hole_w,
-                    geom.hole_h,
-                )
-            };
+        let (win_x, win_y, win_w, win_h, hole_x, hole_y, hole_w, hole_h) = if own_bar
+            && (root_w != geom.monitor_w || root_h != geom.monitor_h)
+            && root_w > 0
+            && root_h > 0
+        {
+            // Under XWayland with HiDPI scaling, root dimensions may be logical while the
+            // screenshot coordinates were physical: scale conservatively outward.
+            let (hx, hy, hw, hh) = geometry::scale_hole_to_surface_bounds(
+                geom.monitor_w,
+                geom.monitor_h,
+                root_w,
+                root_h,
+                geom.hole_x,
+                geom.hole_y,
+                geom.hole_w,
+                geom.hole_h,
+            );
+            (0, 0, root_w, root_h, hx, hy, hw, hh)
+        } else {
+            (
+                geom.monitor_x,
+                geom.monitor_y,
+                geom.monitor_w,
+                geom.monitor_h,
+                geom.hole_x,
+                geom.hole_y,
+                geom.hole_w,
+                geom.hole_h,
+            )
+        };
 
         let curtain_rects =
             geometry::compute_cutout_curtain_rects(win_w, win_h, hole_x, hole_y, hole_w, hole_h);
@@ -2194,10 +2256,16 @@ mod linux_x11 {
         } else {
             &[]
         };
-        if !linux_desktop::apply_x11_window_shape_split(&conn, curtain_win, init_bounding, init_input)
-        {
+        if !linux_desktop::apply_x11_window_shape_split(
+            &conn,
+            curtain_win,
+            init_bounding,
+            init_input,
+        ) {
             let _ = conn.send_request(&x::FreeGc { gc: curtain_gc });
-            let _ = conn.send_request(&x::DestroyWindow { window: curtain_win });
+            let _ = conn.send_request(&x::DestroyWindow {
+                window: curtain_win,
+            });
             if let Some(cmap) = colormap_opt {
                 let _ = conn.send_request(&x::FreeColormap { cmap });
             }
@@ -2205,7 +2273,9 @@ mod linux_x11 {
             return;
         }
 
-        let _ = conn.send_request(&x::MapWindow { window: curtain_win });
+        let _ = conn.send_request(&x::MapWindow {
+            window: curtain_win,
+        });
         let _ = conn.send_request(&x::ConfigureWindow {
             window: curtain_win,
             value_list: &[
@@ -2531,7 +2601,9 @@ mod linux_x11 {
             let _ = conn.send_request(&x::DestroyWindow { window: bw });
         }
         let _ = conn.send_request(&x::FreeGc { gc: curtain_gc });
-        let _ = conn.send_request(&x::DestroyWindow { window: curtain_win });
+        let _ = conn.send_request(&x::DestroyWindow {
+            window: curtain_win,
+        });
         if let Some(cmap) = colormap_opt {
             let _ = conn.send_request(&x::FreeColormap { cmap });
         }
@@ -2550,7 +2622,10 @@ mod tests {
         assert!(!CurtainVisualState::Finalizing.blocks_outside_clicks());
 
         assert!(CurtainVisualState::Recording.dim_alpha() > CurtainVisualState::Paused.dim_alpha());
-        assert_eq!(CurtainVisualState::Recording.border_rgb(), (0xEF, 0x44, 0x44));
+        assert_eq!(
+            CurtainVisualState::Recording.border_rgb(),
+            (0xEF, 0x44, 0x44)
+        );
         assert_eq!(CurtainVisualState::Paused.border_rgb(), (0xF5, 0x9E, 0x0B));
         assert_eq!(
             CurtainVisualState::Finalizing.border_rgb(),
@@ -2595,7 +2670,14 @@ mod tests {
             CurtainVisualState::ConfirmCancel,
             CurtainVisualState::Finalizing,
         ] {
-            render_recording_bar_bgra("01:23", "30 FPS", st, BarButton::Stop, BarButton::None, &mut buf);
+            render_recording_bar_bgra(
+                "01:23",
+                "30 FPS",
+                st,
+                BarButton::Stop,
+                BarButton::None,
+                &mut buf,
+            );
             assert_eq!(buf.len(), (BAR_WIDTH * BAR_HEIGHT * 4) as usize);
             let center_idx = ((BAR_HEIGHT as usize / 2) * (BAR_WIDTH as usize) + 50) * 4;
             assert!(buf[center_idx + 3] > 200);

@@ -846,9 +846,7 @@ mod windows_impl {
                 eprintln!("Frem: Failed to register Ctrl+Alt+P hotkey.");
             }
             if !prtscn_ok {
-                eprintln!(
-                    "Frem: PrintScreen hotkey is already in use; keeping Ctrl+Alt+S active."
-                );
+                eprintln!("Frem: PrintScreen hotkey is already in use; keeping Ctrl+Alt+S active.");
             }
             if !ctrl_alt_s_ok {
                 eprintln!("Frem: Failed to register Ctrl+Alt+S hotkey.");
@@ -1369,10 +1367,7 @@ mod linux_impl {
                         eprintln!("Frem: Failed to register Ctrl+Alt+R hotkey: {}", e);
                     }
                     if let Err(e) = manager.register(shift_prtscn) {
-                        eprintln!(
-                            "Frem: Failed to register Shift+PrintScreen hotkey: {}",
-                            e
-                        );
+                        eprintln!("Frem: Failed to register Shift+PrintScreen hotkey: {}", e);
                     }
 
                     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
@@ -1595,10 +1590,7 @@ mod tests {
             "\"C:\\Program Files\\Frem\\frem.exe\" --daemon"
         );
         assert_eq!(tray_tooltip_for_hotkeys(true, true), "Frem (PrtScn)");
-        assert_eq!(
-            tray_tooltip_for_hotkeys(false, true),
-            "Frem (Ctrl+Alt+S)"
-        );
+        assert_eq!(tray_tooltip_for_hotkeys(false, true), "Frem (Ctrl+Alt+S)");
         assert_eq!(tray_tooltip_for_hotkeys(false, false), "Frem (Tray)");
     }
 }
