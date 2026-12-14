@@ -15,7 +15,7 @@ zeroize = { version = "1.8", features = ["alloc"] }
 dirs = "6.0"
 rfd = "0.15"
 ureq = { version = "2.10", features = ["json"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 parking_lot = "0.12"
 interprocess = { version = "2.4.9", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
