@@ -416,6 +416,7 @@ mod win_impl {
         match state {
             CURTAIN_STATE_PAUSED => (0x40, true, COLORREF_BORDER_PAUSED),
             CURTAIN_STATE_FINALIZING => (0x55, true, COLORREF_BORDER_FINALIZING),
+            CURTAIN_STATE_RECORDING => (0x99, false, COLORREF_BORDER_RECORDING),
             _ => (0x99, false, COLORREF_BORDER_RECORDING),
         }
     }

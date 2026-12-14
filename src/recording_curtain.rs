@@ -737,9 +737,9 @@ impl RecordingCurtain {
                 border_rects,
                 dim_outside,
             )?;
-            return Some(Self {
+            Some(Self {
                 inner: CurtainInner::Windows(win),
-            });
+            })
         }
 
         #[cfg(target_os = "linux")]
@@ -818,6 +818,8 @@ impl RecordingCurtain {
 
     /// Updates the elapsed timer string on backends that own their native control bar.
     pub fn set_elapsed(&self, elapsed: &str) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = elapsed;
         match &self.inner {
             #[cfg(target_os = "windows")]
             CurtainInner::Windows(_) => {}
