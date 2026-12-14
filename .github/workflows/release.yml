@@ -22,7 +22,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -74,7 +74,7 @@ jobs:
   # 2. Security Audit & Dependency Policy (cargo-audit + cargo-deny)
   security-audit:
     name: Security Audit & License Policy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -102,7 +102,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_name: frem-windows-x86_64.zip
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact_name: frem-linux-x86_64.tar.gz
 
@@ -183,7 +183,7 @@ jobs:
     name: Publish GitHub Release
     needs: build-release
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Download All Release Artifacts
         uses: actions/download-artifact@v4
