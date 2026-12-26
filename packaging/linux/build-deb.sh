@@ -30,7 +30,7 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: Frem Team <noreply@frem.app>
-Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libayatana-appindicator3-1 | libappindicator3-1, libx11-6, libxcb1, libxkbcommon0, libwayland-client0, libdbus-1-3
+Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libayatana-appindicator3-1 | libappindicator3-1, libx11-6, libxcb1, libxcb-randr0, libxcb-xfixes0, libxcb-shape0, libxkbcommon0, libwayland-client0, libpipewire-0.3-0 | libpipewire-0.3-0t64, libdbus-1-3
 Recommends: xdg-desktop-portal, libnotify-bin
 Description: 100% offline, privacy-first screenshot annotation tool
  Frem is a fast, offline Lightshot alternative built with Rust and Slint.

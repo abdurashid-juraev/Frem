@@ -49,6 +49,7 @@ gtk = "0.18"
 ashpd = { version = "0.11.1", default-features = false }
 futures-executor = "0.3"
 pipewire = "0.10.1"
+raw-window-handle = "0.6"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 

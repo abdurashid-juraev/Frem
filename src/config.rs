@@ -506,25 +506,16 @@ pub fn serialize_user_config(cfg: &UserConfig) -> String {
     .unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Loads `UserConfig` from disk, returning defaults if the file is absent or unreadable.
-pub fn load_user_config() -> UserConfig {
-    let Some(path) = user_config_path() else {
-        return UserConfig::default();
-    };
-    match fs::read_to_string(&path) {
+static CONFIG_IO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+fn load_user_config_at_unlocked(path: &Path) -> UserConfig {
+    match fs::read_to_string(path) {
         Ok(raw) => parse_user_config(&raw),
         Err(_) => UserConfig::default(),
     }
 }
 
-/// Atomically saves `UserConfig` to disk (temp file + sync + rename) so crashes never corrupt `config.json`.
-pub fn save_user_config(cfg: &UserConfig) -> std::io::Result<()> {
-    let Some(path) = user_config_path() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "config directory unavailable",
-        ));
-    };
+fn save_user_config_at_unlocked(path: &Path, cfg: &UserConfig) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -537,7 +528,7 @@ pub fn save_user_config(cfg: &UserConfig) -> std::io::Result<()> {
         file.write_all(data.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp_path, &path)?;
+        fs::rename(&tmp_path, path)?;
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -545,6 +536,53 @@ pub fn save_user_config(cfg: &UserConfig) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+/// Loads `UserConfig` from disk under an in-process mutex, returning defaults if absent or unreadable.
+pub fn load_user_config() -> UserConfig {
+    let Some(path) = user_config_path() else {
+        return UserConfig::default();
+    };
+    let _guard = CONFIG_IO_LOCK.lock();
+    load_user_config_at_unlocked(&path)
+}
+
+/// Atomically saves `UserConfig` to disk (temp file + sync + rename) under an in-process mutex
+/// so crashes or concurrent writers never corrupt `config.json`.
+pub fn save_user_config(cfg: &UserConfig) -> std::io::Result<()> {
+    let Some(path) = user_config_path() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "config directory unavailable",
+        ));
+    };
+    let _guard = CONFIG_IO_LOCK.lock();
+    save_user_config_at_unlocked(&path, cfg)
+}
+
+/// Performs an atomic, mutex-serialized read-modify-write update on `config.json` at `path`.
+pub fn update_user_config_at<F: FnOnce(&mut UserConfig)>(
+    path: &Path,
+    mutate: F,
+) -> std::io::Result<UserConfig> {
+    let _guard = CONFIG_IO_LOCK.lock();
+    let mut cfg = load_user_config_at_unlocked(path);
+    mutate(&mut cfg);
+    save_user_config_at_unlocked(path, &cfg)?;
+    Ok(cfg)
+}
+
+/// Performs an atomic, mutex-serialized read-modify-write update on the user's `config.json`
+/// so concurrent threads (UI FPS selector, tray toggles, Wayland token persistence) never
+/// clobber each other's settings.
+pub fn update_user_config<F: FnOnce(&mut UserConfig)>(mutate: F) -> std::io::Result<UserConfig> {
+    let Some(path) = user_config_path() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "config directory unavailable",
+        ));
+    };
+    update_user_config_at(&path, mutate)
 }
 
 #[cfg(test)]
@@ -663,5 +701,51 @@ mod tests {
             ensure_mp4_extension(Path::new("demo.MP4")),
             PathBuf::from("demo.MP4")
         );
+    }
+
+    #[test]
+    fn test_concurrent_update_user_config_at_preserves_all_fields() {
+        let dir = std::env::temp_dir().join(format!("frem_cfg_race_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        let p1 = cfg_path.clone();
+        let t1 = std::thread::spawn(move || {
+            update_user_config_at(&p1, |c| {
+                c.recording_fps = 60;
+            })
+            .unwrap();
+        });
+
+        let p2 = cfg_path.clone();
+        let t2 = std::thread::spawn(move || {
+            update_user_config_at(&p2, |c| {
+                c.ask_save_video_dialog = true;
+            })
+            .unwrap();
+        });
+
+        let p3 = cfg_path.clone();
+        let t3 = std::thread::spawn(move || {
+            update_user_config_at(&p3, |c| {
+                c.wayland_restore_token = Some("token-abc".to_string());
+            })
+            .unwrap();
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        t3.join().unwrap();
+
+        let final_cfg = parse_user_config(&fs::read_to_string(&cfg_path).unwrap());
+        assert_eq!(final_cfg.recording_fps, 60);
+        assert!(final_cfg.ask_save_video_dialog);
+        assert_eq!(
+            final_cfg.wayland_restore_token.as_deref(),
+            Some("token-abc")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

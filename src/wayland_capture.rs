@@ -479,7 +479,48 @@ fn select_wl_output_index(outputs: &[WlOutputInfo], cursor: Option<(i32, i32)>) 
             }
         }
     }
-    Some(0)
+    outputs
+        .iter()
+        .position(|o| o.width > 0 && o.height > 0)
+        .or(Some(0))
+}
+
+/// Queries the active Wayland `wl_output` physical pixel bounds `(x, y, width, height)` directly
+/// via the core Wayland protocol (works on GNOME, KDE, Sway, Hyprland, and pure Wayland sessions
+/// without XWayland, returning true physical mode dimensions on fractional/HiDPI setups).
+pub fn query_active_wayland_output() -> Option<(i32, i32, u32, u32)> {
+    let conn = Connection::connect_to_env().ok()?;
+    let mut event_queue = conn.new_event_queue::<ScreencopyState>();
+    let qh = event_queue.handle();
+
+    let display = conn.display();
+    let _registry = display.get_registry(&qh, ());
+
+    let mut state = ScreencopyState {
+        shm: None,
+        manager: None,
+        manager_version: 0,
+        outputs: Vec::new(),
+        shm_spec: None,
+        buffer_done: false,
+        y_invert: false,
+        ready: false,
+        failed: false,
+    };
+
+    event_queue.roundtrip(&mut state).ok()?;
+    event_queue.roundtrip(&mut state).ok()?;
+
+    if let Some(m) = state.manager.take() {
+        m.destroy();
+    }
+
+    let idx = select_wl_output_index(&state.outputs, get_cursor_pos())?;
+    let info = state.outputs.get(idx)?;
+    if info.width <= 0 || info.height <= 0 {
+        return None;
+    }
+    Some((info.x, info.y, info.width as u32, info.height as u32))
 }
 
 fn try_wlr_screencopy() -> Result<RawCapturedFrame, CaptureError> {

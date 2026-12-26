@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub enum DaemonInitResult {
     PrimaryInstance,
     AlreadyRunningSignaled,
+    BindFailed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,7 @@ static RECORDING_FPS: AtomicU32 = AtomicU32::new(30);
 static ASK_SAVE_VIDEO_DIALOG: AtomicBool = AtomicBool::new(false);
 static DIM_OUTSIDE_WHILE_RECORDING: AtomicBool = AtomicBool::new(true);
 static LAST_TRIGGER: Mutex<Option<Instant>> = Mutex::new(None);
+static BOUND_UNIX_SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn is_overlay_active() -> bool {
     OVERLAY_ACTIVE.load(Ordering::SeqCst)
@@ -63,6 +65,8 @@ pub fn get_recording_fps() -> crate::recorder::RecordingFps {
 
 pub fn set_recording_fps(fps: crate::recorder::RecordingFps) {
     RECORDING_FPS.store(fps.as_u32(), Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    windows_impl::sync_fps_menu_checks(fps);
 }
 
 pub fn get_ask_save_video_dialog() -> bool {
@@ -213,9 +217,9 @@ pub fn trigger_record_cancel() {
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn persist_recording_fps(fps: crate::recorder::RecordingFps) {
     set_recording_fps(fps);
-    let mut cfg = crate::config::load_user_config();
-    cfg.recording_fps = fps.as_u32();
-    let _ = crate::config::save_user_config(&cfg);
+    let _ = crate::config::update_user_config(|cfg| {
+        cfg.recording_fps = fps.as_u32();
+    });
 }
 
 pub fn trigger_quit() {
@@ -525,33 +529,60 @@ where
     Ok(handle)
 }
 
-pub fn check_or_signal_existing_instance(cmd: IpcCommand) -> DaemonInitResult {
-    let endpoint = default_ipc_endpoint();
-    if send_ipc_command_at(&endpoint, cmd).is_ok() {
+pub fn check_or_signal_existing_instance_at(
+    endpoint: &IpcEndpoint,
+    cmd: IpcCommand,
+) -> DaemonInitResult {
+    if send_ipc_command_at(endpoint, cmd).is_ok() {
         return DaemonInitResult::AlreadyRunningSignaled;
     }
 
-    let bind_res = bind_ipc_listener_at(&endpoint, |ipc_cmd| match ipc_cmd {
-        IpcCommand::CaptureArea => trigger_capture(),
-        IpcCommand::CaptureFull => trigger_full_capture(),
-        IpcCommand::RecordArea => trigger_record_area(),
-        IpcCommand::RecordFull => trigger_record_full(),
-        IpcCommand::RecordPause => trigger_record_pause(),
-        IpcCommand::RecordStop => trigger_record_stop(),
-        IpcCommand::RecordCancel => trigger_record_cancel(),
-        IpcCommand::Quit => trigger_quit(),
-        IpcCommand::Ping => {}
-    });
+    let make_handler = || {
+        |ipc_cmd| match ipc_cmd {
+            IpcCommand::CaptureArea => trigger_capture(),
+            IpcCommand::CaptureFull => trigger_full_capture(),
+            IpcCommand::RecordArea => trigger_record_area(),
+            IpcCommand::RecordFull => trigger_record_full(),
+            IpcCommand::RecordPause => trigger_record_pause(),
+            IpcCommand::RecordStop => trigger_record_stop(),
+            IpcCommand::RecordCancel => trigger_record_cancel(),
+            IpcCommand::Quit => trigger_quit(),
+            IpcCommand::Ping => {}
+        }
+    };
 
-    match bind_res {
-        Ok(_handle) => DaemonInitResult::PrimaryInstance,
-        Err(_) => {
-            if send_ipc_command_at(&endpoint, cmd).is_ok() {
-                DaemonInitResult::AlreadyRunningSignaled
-            } else {
-                DaemonInitResult::PrimaryInstance
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match bind_ipc_listener_at(endpoint, make_handler()) {
+            Ok(_handle) => {
+                if let Some(ref unix_path) = endpoint.unix_path {
+                    *BOUND_UNIX_SOCKET.lock() = Some(unix_path.clone());
+                }
+                return DaemonInitResult::PrimaryInstance;
+            }
+            Err(err) => {
+                last_err = err.to_string();
+                if send_ipc_command_at(endpoint, cmd).is_ok() {
+                    return DaemonInitResult::AlreadyRunningSignaled;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
         }
+    }
+
+    DaemonInitResult::BindFailed(last_err)
+}
+
+pub fn check_or_signal_existing_instance(cmd: IpcCommand) -> DaemonInitResult {
+    check_or_signal_existing_instance_at(&default_ipc_endpoint(), cmd)
+}
+
+/// Removes the bound Unix domain socket file (if any) during clean daemon shutdown.
+pub fn cleanup_ipc_socket() {
+    if let Some(path) = BOUND_UNIX_SOCKET.lock().take() {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -707,6 +738,7 @@ mod windows_impl {
         ask_save_video: CheckMenuItem,
         dim_outside: CheckMenuItem,
         autostart: CheckMenuItem,
+        auto_update: CheckMenuItem,
     }
 
     thread_local! {
@@ -714,7 +746,7 @@ mod windows_impl {
             const { std::cell::RefCell::new(None) };
     }
 
-    fn sync_fps_menu_checks(fps: crate::recorder::RecordingFps) {
+    pub(super) fn sync_fps_menu_checks(fps: crate::recorder::RecordingFps) {
         let _ = slint::invoke_from_event_loop(move || {
             TRAY_CHECK_ITEMS.with(|cell| {
                 if let Some(items) = cell.borrow().as_ref() {
@@ -791,27 +823,30 @@ mod windows_impl {
     }
 
     fn notify_printscreen_conflict_once() {
-        let mut cfg = crate::config::load_user_config();
-        if cfg.hotkey_conflict_warned {
+        let mut already_warned = false;
+        let _ = crate::config::update_user_config(|cfg| {
+            if cfg.hotkey_conflict_warned {
+                already_warned = true;
+            } else {
+                cfg.hotkey_conflict_warned = true;
+            }
+        });
+        if already_warned {
             return;
         }
-        cfg.hotkey_conflict_warned = true;
-        let _ = crate::config::save_user_config(&cfg);
 
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(500));
-            let _ = slint::invoke_from_event_loop(|| {
-                rfd::MessageDialog::new()
-                    .set_title("Frem - PrintScreen Hotkey In Use")
-                    .set_description(
-                        "PrintScreen is already registered by another app (such as Windows Snipping Tool or Lightshot).\n\n\
-                        Ctrl+Alt+S remains active for taking screenshots.\n\n\
-                        Windows 11 hint: To free PrintScreen, open Settings > Accessibility > Keyboard and disable \"Use the Print screen key to open screen capture\".",
-                    )
-                    .set_buttons(rfd::MessageButtons::Ok)
-                    .set_level(rfd::MessageLevel::Info)
-                    .show();
-            });
+            rfd::MessageDialog::new()
+                .set_title("Frem - PrintScreen Hotkey In Use")
+                .set_description(
+                    "PrintScreen is already registered by another app (such as Windows Snipping Tool or Lightshot).\n\n\
+                    Ctrl+Alt+S remains active for taking screenshots.\n\n\
+                    Windows 11 hint: To free PrintScreen, open Settings > Accessibility > Keyboard and disable \"Use the Print screen key to open screen capture\".",
+                )
+                .set_buttons(rfd::MessageButtons::Ok)
+                .set_level(rfd::MessageLevel::Info)
+                .show();
         });
     }
 
@@ -823,18 +858,25 @@ mod windows_impl {
         set_ask_save_video_dialog(user_cfg.ask_save_video_dialog);
         set_dim_outside_while_recording(user_cfg.dim_outside_while_recording);
 
-        // Register Global Hotkeys (PrintScreen, Ctrl+Alt+S, Ctrl+Alt+R, Ctrl+Alt+P)
+        // Register Global Hotkeys (PrintScreen, Shift+PrintScreen, Ctrl+Alt+S, Ctrl+Alt+R, Ctrl+Alt+P)
         let mut prtscn_ok = false;
         let mut ctrl_alt_s_ok = false;
+        let mut full_hotkey_id: Option<u32> = None;
         let mut record_hotkey_id: Option<u32> = None;
         let mut pause_hotkey_id: Option<u32> = None;
         let hotkey_manager = if let Ok(manager) = GlobalHotKeyManager::new() {
             let prtscn = HotKey::new(None, Code::PrintScreen);
+            let shift_prtscn = HotKey::new(Some(Modifiers::SHIFT), Code::PrintScreen);
             let ctrl_alt_s = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyS);
             let ctrl_alt_r = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyR);
             let ctrl_alt_p = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP);
             prtscn_ok = manager.register(prtscn).is_ok();
             ctrl_alt_s_ok = manager.register(ctrl_alt_s).is_ok();
+            if manager.register(shift_prtscn).is_ok() {
+                full_hotkey_id = Some(shift_prtscn.id());
+            } else {
+                eprintln!("Frem: Failed to register Shift+PrintScreen hotkey.");
+            }
             if manager.register(ctrl_alt_r).is_ok() {
                 record_hotkey_id = Some(ctrl_alt_r.id());
             } else {
@@ -864,7 +906,9 @@ mod windows_impl {
         GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
             let _ = std::panic::catch_unwind(|| {
                 if event.state == HotKeyState::Pressed {
-                    if record_hotkey_id == Some(event.id) {
+                    if full_hotkey_id == Some(event.id) {
+                        trigger_full_capture();
+                    } else if record_hotkey_id == Some(event.id) {
                         trigger_record_full();
                     } else if pause_hotkey_id == Some(event.id) {
                         trigger_record_pause();
@@ -977,6 +1021,7 @@ mod windows_impl {
                 ask_save_video: ask_save_video_i,
                 dim_outside: dim_outside_i,
                 autostart: autostart_i,
+                auto_update: auto_update_i,
             });
         });
 
@@ -1027,9 +1072,9 @@ mod windows_impl {
                             }
                         });
                     });
-                    let mut cfg = crate::config::load_user_config();
-                    cfg.ask_save_video_dialog = want_ask;
-                    let _ = crate::config::save_user_config(&cfg);
+                    let _ = crate::config::update_user_config(|cfg| {
+                        cfg.ask_save_video_dialog = want_ask;
+                    });
                 } else if event.id == dim_outside_id {
                     let want_dim = !get_dim_outside_while_recording();
                     set_dim_outside_while_recording(want_dim);
@@ -1040,9 +1085,9 @@ mod windows_impl {
                             }
                         });
                     });
-                    let mut cfg = crate::config::load_user_config();
-                    cfg.dim_outside_while_recording = want_dim;
-                    let _ = crate::config::save_user_config(&cfg);
+                    let _ = crate::config::update_user_config(|cfg| {
+                        cfg.dim_outside_while_recording = want_dim;
+                    });
                 } else if event.id == autostart_id {
                     let prev = autostart_state.load(Ordering::SeqCst);
                     let want_enabled = !prev;
@@ -1063,9 +1108,16 @@ mod windows_impl {
                 } else if event.id == auto_update_id {
                     let want_enabled = !auto_update_state.load(Ordering::SeqCst);
                     auto_update_state.store(want_enabled, Ordering::SeqCst);
-                    let mut cfg = crate::config::load_user_config();
-                    cfg.auto_update_check = want_enabled;
-                    let _ = crate::config::save_user_config(&cfg);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        TRAY_CHECK_ITEMS.with(|cell| {
+                            if let Some(items) = cell.borrow().as_ref() {
+                                items.auto_update.set_checked(want_enabled);
+                            }
+                        });
+                    });
+                    let _ = crate::config::update_user_config(|cfg| {
+                        cfg.auto_update_check = want_enabled;
+                    });
                 } else if event.id == update_id {
                     trigger_update_check();
                 } else if event.id == quit_id {
@@ -1133,14 +1185,18 @@ mod linux_impl {
         RecordStop,
         RecordCancel,
         SetFps(crate::recorder::RecordingFps),
+        ToggleAskSaveVideo,
         ToggleDimOutside,
+        ToggleAutoUpdate,
         WaylandHelp,
         CheckUpdates,
         Quit,
     }
 
-    fn spawn_linux_tray_thread() {
+    fn spawn_linux_tray_thread(initial_auto_update: bool) {
         let (tx, rx) = mpsc::channel::<TrayAction>();
+        let auto_update_state = Arc::new(AtomicBool::new(initial_auto_update));
+        let auto_update_dispatch = auto_update_state.clone();
 
         let _ = std::thread::Builder::new()
             .name("frem-tray-dispatch".into())
@@ -1175,12 +1231,26 @@ mod linux_impl {
                         TrayAction::SetFps(fps) => {
                             persist_recording_fps(fps);
                         }
+                        TrayAction::ToggleAskSaveVideo => {
+                            let want_ask = !get_ask_save_video_dialog();
+                            set_ask_save_video_dialog(want_ask);
+                            let _ = crate::config::update_user_config(|cfg| {
+                                cfg.ask_save_video_dialog = want_ask;
+                            });
+                        }
                         TrayAction::ToggleDimOutside => {
                             let want_dim = !get_dim_outside_while_recording();
                             set_dim_outside_while_recording(want_dim);
-                            let mut cfg = crate::config::load_user_config();
-                            cfg.dim_outside_while_recording = want_dim;
-                            let _ = crate::config::save_user_config(&cfg);
+                            let _ = crate::config::update_user_config(|cfg| {
+                                cfg.dim_outside_while_recording = want_dim;
+                            });
+                        }
+                        TrayAction::ToggleAutoUpdate => {
+                            let want_enabled = !auto_update_dispatch.load(Ordering::SeqCst);
+                            auto_update_dispatch.store(want_enabled, Ordering::SeqCst);
+                            let _ = crate::config::update_user_config(|cfg| {
+                                cfg.auto_update_check = want_enabled;
+                            });
                         }
                         TrayAction::WaylandHelp => {
                             std::thread::spawn(linux_desktop::show_wayland_help_dialog);
@@ -1208,19 +1278,36 @@ mod linux_impl {
 
                 let is_wayland = linux_desktop::is_wayland_session();
                 let updater_enabled = !crate::updater::is_updater_disabled();
+                let initial_fps = get_recording_fps();
 
                 let tray_menu = Menu::new();
                 let capture_i = MenuItem::new("Take Screenshot (PrtScn)", true, None);
                 let full_i = MenuItem::new("Capture Full Screen", true, None);
                 let rec_area_i = MenuItem::new("Record Area (MP4)", true, None);
                 let rec_full_i = MenuItem::new("Record Full Screen (Ctrl+Alt+R)", true, None);
-                let rec_pause_i = MenuItem::new("⏸ Pause / Resume Recording", true, None);
+                let rec_pause_i =
+                    MenuItem::new("⏸ Pause / Resume Recording (Ctrl+Alt+P)", true, None);
                 let rec_stop_i = MenuItem::new("⏹ Stop & Save Recording", true, None);
                 let rec_cancel_i = MenuItem::new("✖ Cancel Recording", true, None);
                 let fps_submenu = Submenu::new("Recording FPS", true);
-                let fps_15_i = MenuItem::new("15 FPS", true, None);
-                let fps_30_i = MenuItem::new("30 FPS (Default)", true, None);
-                let fps_60_i = MenuItem::new("60 FPS", true, None);
+                let fps_15_i = CheckMenuItem::new(
+                    "15 FPS",
+                    true,
+                    initial_fps == crate::recorder::RecordingFps::Fps15,
+                    None,
+                );
+                let fps_30_i = CheckMenuItem::new(
+                    "30 FPS (Default)",
+                    true,
+                    initial_fps == crate::recorder::RecordingFps::Fps30,
+                    None,
+                );
+                let fps_60_i = CheckMenuItem::new(
+                    "60 FPS",
+                    true,
+                    initial_fps == crate::recorder::RecordingFps::Fps60,
+                    None,
+                );
                 let _ = fps_submenu.append_items(&[&fps_15_i, &fps_30_i, &fps_60_i]);
                 let dim_outside_i = CheckMenuItem::new(
                     "Dim Outside While Recording",
@@ -1228,9 +1315,25 @@ mod linux_impl {
                     get_dim_outside_while_recording(),
                     None,
                 );
+                let ask_save_video_i = CheckMenuItem::new(
+                    "Ask Where to Save Videos",
+                    true,
+                    get_ask_save_video_dialog(),
+                    None,
+                );
 
                 let wayland_help_i = if is_wayland {
                     Some(MenuItem::new("Wayland Shortcuts Help...", true, None))
+                } else {
+                    None
+                };
+                let auto_update_i = if updater_enabled {
+                    Some(CheckMenuItem::new(
+                        "Auto-check for Updates",
+                        true,
+                        auto_update_state.load(Ordering::SeqCst),
+                        None,
+                    ))
                 } else {
                     None
                 };
@@ -1252,13 +1355,19 @@ mod linux_impl {
                 let _ = tray_menu.append(&rec_full_i);
                 let _ = tray_menu.append(&fps_submenu);
                 let _ = tray_menu.append(&dim_outside_i);
+                let _ = tray_menu.append(&ask_save_video_i);
                 if let Some(ref item) = wayland_help_i {
                     let _ = tray_menu.append(&PredefinedMenuItem::separator());
                     let _ = tray_menu.append(item);
                 }
-                if let Some(ref item) = update_i {
+                if updater_enabled {
                     let _ = tray_menu.append(&PredefinedMenuItem::separator());
-                    let _ = tray_menu.append(item);
+                    if let Some(ref auto_item) = auto_update_i {
+                        let _ = tray_menu.append(auto_item);
+                    }
+                    if let Some(ref item) = update_i {
+                        let _ = tray_menu.append(item);
+                    }
                 }
                 let _ = tray_menu.append(&PredefinedMenuItem::separator());
                 let _ = tray_menu.append(&quit_i);
@@ -1274,9 +1383,30 @@ mod linux_impl {
                 let fps_30_id = fps_30_i.id().clone();
                 let fps_60_id = fps_60_i.id().clone();
                 let dim_outside_id = dim_outside_i.id().clone();
+                let ask_save_video_id = ask_save_video_i.id().clone();
                 let wayland_help_id = wayland_help_i.as_ref().map(|i| i.id().clone());
+                let auto_update_id = auto_update_i.as_ref().map(|i| i.id().clone());
                 let update_id = update_i.as_ref().map(|i| i.id().clone());
                 let quit_id = quit_i.id().clone();
+
+                // Keep radio-style FPS checkmarks in sync with both tray clicks and OverlayWindow FPS pills.
+                let fps_menu_dirty = Arc::new(AtomicBool::new(false));
+                let fps_menu_dirty_sync = fps_menu_dirty.clone();
+                let fps_15_sync = fps_15_i.clone();
+                let fps_30_sync = fps_30_i.clone();
+                let fps_60_sync = fps_60_i.clone();
+                let synced_fps = std::cell::Cell::new(initial_fps);
+                gtk::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                    let cur = get_recording_fps();
+                    if cur != synced_fps.get() || fps_menu_dirty_sync.swap(false, Ordering::Relaxed)
+                    {
+                        synced_fps.set(cur);
+                        fps_15_sync.set_checked(cur == crate::recorder::RecordingFps::Fps15);
+                        fps_30_sync.set_checked(cur == crate::recorder::RecordingFps::Fps30);
+                        fps_60_sync.set_checked(cur == crate::recorder::RecordingFps::Fps60);
+                    }
+                    gtk::glib::ControlFlow::Continue
+                });
 
                 MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1295,16 +1425,23 @@ mod linux_impl {
                         } else if event.id == rec_cancel_id {
                             let _ = tx.send(TrayAction::RecordCancel);
                         } else if event.id == fps_15_id {
+                            fps_menu_dirty.store(true, Ordering::Relaxed);
                             let _ =
                                 tx.send(TrayAction::SetFps(crate::recorder::RecordingFps::Fps15));
                         } else if event.id == fps_30_id {
+                            fps_menu_dirty.store(true, Ordering::Relaxed);
                             let _ =
                                 tx.send(TrayAction::SetFps(crate::recorder::RecordingFps::Fps30));
                         } else if event.id == fps_60_id {
+                            fps_menu_dirty.store(true, Ordering::Relaxed);
                             let _ =
                                 tx.send(TrayAction::SetFps(crate::recorder::RecordingFps::Fps60));
                         } else if event.id == dim_outside_id {
                             let _ = tx.send(TrayAction::ToggleDimOutside);
+                        } else if event.id == ask_save_video_id {
+                            let _ = tx.send(TrayAction::ToggleAskSaveVideo);
+                        } else if auto_update_id.as_ref() == Some(&event.id) {
+                            let _ = tx.send(TrayAction::ToggleAutoUpdate);
                         } else if wayland_help_id.as_ref() == Some(&event.id) {
                             let _ = tx.send(TrayAction::WaylandHelp);
                         } else if update_id.as_ref() == Some(&event.id) {
@@ -1315,9 +1452,10 @@ mod linux_impl {
                     }));
                 }));
 
+                let tooltip = if is_wayland { "Frem" } else { "Frem (PrtScn)" };
                 let mut builder = TrayIconBuilder::new()
                     .with_menu(Box::new(tray_menu))
-                    .with_tooltip("Frem (PrtScn)");
+                    .with_tooltip(tooltip);
                 if let Some(icon) = generate_tray_icon() {
                     builder = builder.with_icon(icon);
                 }
@@ -1353,9 +1491,12 @@ mod linux_impl {
                         HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyS);
                     let ctrl_alt_r =
                         HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyR);
+                    let ctrl_alt_p =
+                        HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP);
                     let shift_prtscn = HotKey::new(Some(Modifiers::SHIFT), Code::PrintScreen);
                     let full_id = shift_prtscn.id();
                     let record_id = ctrl_alt_r.id();
+                    let pause_id = ctrl_alt_p.id();
 
                     if let Err(e) = manager.register(prtscn) {
                         eprintln!("Frem: Failed to register PrintScreen hotkey: {}", e);
@@ -1365,6 +1506,9 @@ mod linux_impl {
                     }
                     if let Err(e) = manager.register(ctrl_alt_r) {
                         eprintln!("Frem: Failed to register Ctrl+Alt+R hotkey: {}", e);
+                    }
+                    if let Err(e) = manager.register(ctrl_alt_p) {
+                        eprintln!("Frem: Failed to register Ctrl+Alt+P hotkey: {}", e);
                     }
                     if let Err(e) = manager.register(shift_prtscn) {
                         eprintln!("Frem: Failed to register Shift+PrintScreen hotkey: {}", e);
@@ -1377,6 +1521,8 @@ mod linux_impl {
                                     trigger_full_capture();
                                 } else if event.id == record_id {
                                     trigger_record_full();
+                                } else if event.id == pause_id {
+                                    trigger_record_pause();
                                 } else {
                                     trigger_capture();
                                 }
@@ -1402,7 +1548,7 @@ mod linux_impl {
             None
         };
 
-        spawn_linux_tray_thread();
+        spawn_linux_tray_thread(user_cfg.auto_update_check);
 
         DaemonState {
             _hotkey_manager: hotkey_manager,
@@ -1592,5 +1738,25 @@ mod tests {
         assert_eq!(tray_tooltip_for_hotkeys(true, true), "Frem (PrtScn)");
         assert_eq!(tray_tooltip_for_hotkeys(false, true), "Frem (Ctrl+Alt+S)");
         assert_eq!(tray_tooltip_for_hotkeys(false, false), "Frem (Tray)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ipc_bind_failure_does_not_claim_primary_instance() {
+        let dir = std::env::temp_dir().join(format!("frem_bad_sock_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_ep = IpcEndpoint {
+            raw: dir.to_string_lossy().into_owned(),
+            unix_path: Some(dir.clone()),
+            verify_tmp_owner: false,
+        };
+        let res = check_or_signal_existing_instance_at(&bad_ep, IpcCommand::Ping);
+        assert!(
+            matches!(res, DaemonInitResult::BindFailed(_)),
+            "expected BindFailed instead of socketless zombie PrimaryInstance, got {:?}",
+            res
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

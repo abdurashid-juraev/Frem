@@ -106,10 +106,53 @@ pub fn maybe_show_wayland_help_once() {
     }
 }
 
+/// Extracts the exact X11 window XID directly from a Slint window via `raw-window-handle`,
+/// avoiding ambiguous `_NET_WM_PID` tree scans that can collide with GTK tray or winit helper windows.
+#[cfg(target_os = "linux")]
+pub fn x11_window_id_from_slint(window: &slint::Window) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
+
+    let mut xid: Option<u32> = None;
+    let _ = window.with_winit_window(|winit_win| {
+        if let Ok(handle) = winit_win.window_handle() {
+            match handle.as_raw() {
+                RawWindowHandle::Xlib(h) => {
+                    if let Ok(id) = u32::try_from(h.window) {
+                        if id != 0 {
+                            xid = Some(id);
+                        }
+                    }
+                }
+                RawWindowHandle::Xcb(h) => {
+                    let id = h.window.get();
+                    if id != 0 {
+                        xid = Some(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    xid
+}
+
+/// Applies X11 EWMH hints (`_NET_WM_STATE_ABOVE`, `_NET_WM_STATE_SKIP_TASKBAR`,
+/// `_NET_WM_STATE_SKIP_PAGER`) and `WM_CLASS = frem-overlay` directly to `window`.
+#[cfg(target_os = "linux")]
+pub fn setup_x11_overlay_window_for(window: &slint::Window) {
+    setup_x11_overlay_window_with_xid(x11_window_id_from_slint(window));
+}
+
 /// Applies X11 EWMH hints (`_NET_WM_STATE_ABOVE`, `_NET_WM_STATE_SKIP_TASKBAR`,
 /// `_NET_WM_STATE_SKIP_PAGER`) and `WM_CLASS = frem-overlay` to the overlay window.
 #[cfg(target_os = "linux")]
 pub fn setup_x11_overlay_window() {
+    setup_x11_overlay_window_with_xid(None);
+}
+
+#[cfg(target_os = "linux")]
+fn setup_x11_overlay_window_with_xid(explicit_xid: Option<u32>) {
     use xcb::x;
 
     let Ok((conn, screen_num)) = xcb::Connection::connect(None) else {
@@ -129,9 +172,6 @@ pub fn setup_x11_overlay_window() {
         conn.wait_for_reply(cookie).ok().map(|r| r.atom())
     };
 
-    let Some(atom_net_wm_pid) = intern(b"_NET_WM_PID") else {
-        return;
-    };
     let Some(atom_net_wm_state) = intern(b"_NET_WM_STATE") else {
         return;
     };
@@ -145,9 +185,17 @@ pub fn setup_x11_overlay_window() {
         return;
     };
 
-    let pid = std::process::id();
-    let Some(win) = find_x11_window_by_pid(&conn, root, atom_net_wm_pid, pid) else {
-        return;
+    let win: x::Window = if let Some(raw_xid) = explicit_xid {
+        xcb::XidNew::new(raw_xid)
+    } else {
+        let Some(atom_net_wm_pid) = intern(b"_NET_WM_PID") else {
+            return;
+        };
+        let pid = std::process::id();
+        let Some(found) = find_x11_window_by_pid(&conn, root, atom_net_wm_pid, pid) else {
+            return;
+        };
+        found
     };
 
     // Set WM_CLASS = "frem-overlay\0frem-overlay\0"
@@ -202,6 +250,7 @@ fn find_x11_window_by_pid(
     use xcb::x;
     let mut stack = vec![root];
     let mut visited = 0usize;
+    let mut fallback_unmapped: Option<xcb::x::Window> = None;
     while let Some(win) = stack.pop() {
         visited += 1;
         if visited > 4096 {
@@ -218,7 +267,15 @@ fn find_x11_window_by_pid(
         if let Ok(reply) = conn.wait_for_reply(prop_cookie) {
             let vals: &[u32] = reply.value();
             if vals.first().copied() == Some(target_pid) && win != root {
-                return Some(win);
+                let attr_cookie = conn.send_request(&x::GetWindowAttributes { window: win });
+                if let Ok(attr) = conn.wait_for_reply(attr_cookie) {
+                    if attr.map_state() == x::MapState::Viewable {
+                        return Some(win);
+                    }
+                }
+                if fallback_unmapped.is_none() {
+                    fallback_unmapped = Some(win);
+                }
             }
         }
         let tree_cookie = conn.send_request(&x::QueryTree { window: win });
@@ -226,7 +283,7 @@ fn find_x11_window_by_pid(
             stack.extend_from_slice(tree.children());
         }
     }
-    None
+    fallback_unmapped
 }
 
 /// Computes up to 4 non-overlapping curtain rectangles covering `(0, 0, screen_w, screen_h)`

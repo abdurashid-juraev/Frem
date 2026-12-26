@@ -330,6 +330,19 @@ pub fn move_temp_recording_unique_in_dir(
 
 /// Detects the full-screen physical bounds of the monitor currently under the cursor.
 pub fn active_monitor_region() -> Result<RecordingRegion, String> {
+    #[cfg(target_os = "linux")]
+    if crate::linux_desktop::is_wayland_session() {
+        if let Some((x, y, width, height)) = crate::wayland_capture::query_active_wayland_output() {
+            return RecordingRegion {
+                x,
+                y,
+                width,
+                height,
+            }
+            .aligned();
+        }
+    }
+
     let monitors = xcap::Monitor::all().map_err(|e| format!("Failed to list monitors: {}", e))?;
     if monitors.is_empty() {
         return Err("No monitor detected for screen recording.".to_string());
@@ -1001,7 +1014,9 @@ fn run_capture_loop<C: FrameCapturer>(
     let mut last_tick = Instant::now();
     let mut next_frame_due = Instant::now();
     let mut captured_count: u64 = 0;
+    let mut last_ts_ms: u64 = 0;
     let mut first_capture_failure: Option<Instant> = None;
+    let mut spare_buf: Option<Vec<u8>> = None;
     let mut was_paused = false;
     const CAPTURE_RECOVERY_GRACE: Duration = Duration::from_secs(5);
 
@@ -1026,7 +1041,9 @@ fn run_capture_loop<C: FrameCapturer>(
                 was_paused = false;
             }
             let now = Instant::now();
-            last_tick = now;
+            // Offset `last_tick` by one nominal frame interval so the frame captured right
+            // before pause receives a clean 1-frame duration upon resume rather than a ~0ms spike.
+            last_tick = now.checked_sub(frame_interval).unwrap_or(now);
             next_frame_due = now;
             continue;
         }
@@ -1053,23 +1070,26 @@ fn run_capture_loop<C: FrameCapturer>(
             continue;
         }
 
-        // Pull a pre-allocated buffer from the pool without blocking.
-        let mut rgba_buf = match empty_rx.try_recv() {
-            Ok(buf) => buf,
-            Err(mpsc::TryRecvError::Empty) => {
-                // Encoder is busy: drop this tick rather than allocating or stalling.
-                shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
-                next_frame_due += frame_interval;
-                let after = Instant::now();
-                if next_frame_due < after {
-                    next_frame_due = after;
+        // Pull a pre-allocated buffer from our local spare slot or the ring pool without blocking.
+        let mut rgba_buf = match spare_buf.take() {
+            Some(buf) => buf,
+            None => match empty_rx.try_recv() {
+                Ok(buf) => buf,
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Encoder is busy: drop this tick rather than allocating or stalling.
+                    shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    next_frame_due += frame_interval;
+                    let after = Instant::now();
+                    if next_frame_due < after {
+                        next_frame_due = after;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                // Encoder exited (error or cancel).
-                break;
-            }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // Encoder exited (error or cancel).
+                    break;
+                }
+            },
         };
 
         let capture_time = Instant::now();
@@ -1084,15 +1104,11 @@ fn run_capture_loop<C: FrameCapturer>(
                 if captured_count > 0 {
                     let started = *first_capture_failure.get_or_insert(capture_time);
                     if capture_time.saturating_duration_since(started) < CAPTURE_RECOVERY_GRACE {
-                        // Recycle buffer back to pool by not dropping it (send back via wait or drop?
-                        // Actually, keep the buffer and retry on next frame tick without sending).
                         next_frame_due += frame_interval;
                         let after = Instant::now();
                         if next_frame_due < after {
                             next_frame_due = after;
                         }
-                        // Return buffer to encoder? No, empty_rx only receives from encode thread,
-                        // so re-trying with a tiny sleep preserves the pool buffer!
                         #[cfg(target_os = "windows")]
                         if let Some(ref timer) = high_res_timer {
                             timer.sleep(Duration::from_millis(16));
@@ -1101,8 +1117,7 @@ fn run_capture_loop<C: FrameCapturer>(
                         }
                         #[cfg(not(target_os = "windows"))]
                         thread::sleep(Duration::from_millis(16));
-                        // Try once more next iteration — wait: dropping rgba_buf here would shrink
-                        // the 3-buffer pool! Send a keepalive/retry loop until recovered or stopped.
+
                         let mut recovered = false;
                         while !shared.stop_requested.load(Ordering::SeqCst)
                             && !shared.paused.load(Ordering::SeqCst)
@@ -1125,6 +1140,9 @@ fn run_capture_loop<C: FrameCapturer>(
                                 shared.record_error(err);
                                 break;
                             }
+                            // Preserve `rgba_buf` in `spare_buf` when interrupted by pause
+                            // so the 3-buffer pool never shrinks!
+                            spare_buf = Some(rgba_buf);
                             continue;
                         }
                     } else {
@@ -1139,15 +1157,23 @@ fn run_capture_loop<C: FrameCapturer>(
         }
 
         let captured_now = Instant::now();
-        let delta = captured_now.saturating_duration_since(last_tick);
+        let is_first = captured_count == 0;
+        let delta = if is_first {
+            Duration::ZERO
+        } else {
+            captured_now.saturating_duration_since(last_tick)
+        };
         last_tick = captured_now;
 
-        let is_first = captured_count == 0;
-        let ts_ms = active_elapsed.as_millis() as u64;
-        captured_count += 1;
-        if captured_count > 1 {
+        if !is_first {
             active_elapsed += delta;
         }
+        let mut ts_ms = active_elapsed.as_millis() as u64;
+        if !is_first && ts_ms <= last_ts_ms {
+            ts_ms = last_ts_ms + 1;
+        }
+        last_ts_ms = ts_ms;
+        captured_count += 1;
         shared
             .elapsed_ms
             .store(active_elapsed.as_millis() as u64, Ordering::Relaxed);
@@ -1231,16 +1257,16 @@ fn run_encode_loop(
             }
         }
 
-        let duration_ticks = if frame.is_first || frame_index == 0 {
-            nominal_ticks
-        } else {
-            ((frame.delta.as_nanos() * u128::from(VIDEO_TIMESCALE)) / 1_000_000_000).clamp(
-                u128::from(nominal_ticks / 2).max(1),
-                u128::from(VIDEO_TIMESCALE * 2),
-            ) as u32
-        };
+        if !frame.is_first && frame_index > 0 {
+            let prev_duration_ticks =
+                ((frame.delta.as_nanos() * u128::from(VIDEO_TIMESCALE)) / 1_000_000_000).clamp(
+                    u128::from(nominal_ticks / 2).max(1),
+                    u128::from(VIDEO_TIMESCALE * 2),
+                ) as u32;
+            muxer.set_last_sample_duration(prev_duration_ticks);
+        }
 
-        if let Err(e) = muxer.write_sample_nals(&nal_refs, duration_ticks, is_keyframe) {
+        if let Err(e) = muxer.write_sample_nals(&nal_refs, nominal_ticks, is_keyframe) {
             let msg = format!("Failed to write MP4 video frame: {}", e);
             shared.record_error(msg.clone());
             shared.signal_stop(false);
@@ -1732,5 +1758,70 @@ mod tests {
         ctrl.cancel();
         assert_eq!(ctrl.phase(), RecordingPhase::Idle);
         assert!(!tmp.exists());
+    }
+
+    struct FlakyPauseCapturer {
+        w: u32,
+        h: u32,
+        fail_active: Arc<AtomicBool>,
+        calls: u64,
+    }
+
+    impl FrameCapturer for FlakyPauseCapturer {
+        fn dimensions(&self) -> (u32, u32) {
+            (self.w, self.h)
+        }
+
+        fn capture_rgba(&mut self, rgba_out: &mut Vec<u8>) -> Result<(), String> {
+            self.calls += 1;
+            if self.calls > 1 && self.fail_active.load(Ordering::SeqCst) {
+                return Err("simulated transient capture failure".to_string());
+            }
+            let expected = (self.w as usize) * (self.h as usize) * 4;
+            rgba_out.resize(expected, 200);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_pause_during_capture_recovery_preserves_all_pool_buffers() {
+        let tmp =
+            std::env::temp_dir().join(format!("frem_pool_pause_rec_{}.mp4", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+
+        let fail_active = Arc::new(AtomicBool::new(false));
+        let cap = FlakyPauseCapturer {
+            w: 64,
+            h: 64,
+            fail_active: fail_active.clone(),
+            calls: 0,
+        };
+        let ctrl = RecorderController::new();
+        ctrl.start_with_capturer(cap, RecordingFps::Fps30, tmp.clone())
+            .unwrap();
+
+        // Wait for initial good frame, then repeat 5x (exceeding FRAME_POOL_SIZE = 3):
+        // trigger transient failure -> enter recovery loop -> pause -> clear failure -> resume.
+        thread::sleep(Duration::from_millis(60));
+        for _ in 0..5 {
+            fail_active.store(true, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(45));
+            ctrl.set_paused(true);
+            thread::sleep(Duration::from_millis(25));
+            fail_active.store(false, Ordering::SeqCst);
+            ctrl.set_paused(false);
+            thread::sleep(Duration::from_millis(45));
+        }
+
+        let before = ctrl.frame_count();
+        thread::sleep(Duration::from_millis(120));
+        let summary = ctrl.stop().unwrap();
+        assert!(
+            summary.frame_count > before,
+            "pool buffers must not leak across recovery+pause cycles (before={}, after={})",
+            before,
+            summary.frame_count
+        );
+        let _ = fs::remove_file(&summary.temp_path);
     }
 }

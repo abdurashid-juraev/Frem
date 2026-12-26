@@ -155,6 +155,15 @@ impl<W: Write + Seek> Mp4Writer<W> {
         self.sample_sizes.len()
     }
 
+    /// Updates the display duration (in `timescale` ticks) of the most recently written sample.
+    /// Used by the streaming recorder when the next frame arrives so each sample's `stts` delta
+    /// reflects the true wall-clock interval it remained on screen.
+    pub fn set_last_sample_duration(&mut self, duration_ticks: u32) {
+        if let Some(last) = self.sample_durations.last_mut() {
+            *last = duration_ticks.max(1);
+        }
+    }
+
     /// Patches the `mdat` box length, appends the `moov` box, and flushes the underlying writer.
     pub fn finish(mut self) -> io::Result<W> {
         if self.finished {
@@ -474,8 +483,10 @@ mod tests {
         assert!(writer
             .write_sample_nals(&[&sps, &pps, &idr], 3000, true)
             .unwrap());
+        writer.set_last_sample_duration(4500);
         assert!(writer.write_sample_nals(&[&pframe], 3000, false).unwrap());
         assert_eq!(writer.sample_count(), 2);
+        assert_eq!(writer.sample_durations, vec![4500, 3000]);
 
         let bytes = writer.finish().unwrap().into_inner();
         assert!(bytes.len() > 100);

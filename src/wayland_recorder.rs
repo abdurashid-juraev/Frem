@@ -68,11 +68,38 @@ fn classify_screencast_ashpd_err(stage: &str, err: ashpd::Error) -> CaptureError
 }
 
 /// Opens a Wayland ScreenCast portal session via `ashpd` and returns the PipeWire node ID and FD.
+/// Automatically retries once without the cached `wayland_restore_token` if the portal rejects a
+/// stale or revoked token.
 fn open_portal_screencast_with_cursor(
     cursor_mode: CursorMode,
 ) -> Result<PortalSessionInfo, CaptureError> {
     let saved_token = config::load_user_config().wayland_restore_token;
+    match open_portal_screencast_attempt(cursor_mode, saved_token.as_deref()) {
+        Ok(info) => Ok(info),
+        Err(err)
+            if saved_token.is_some()
+                && matches!(
+                    err,
+                    CaptureError::PermissionDenied(_) | CaptureError::Transient(_)
+                ) =>
+        {
+            eprintln!(
+                "Frem: Wayland ScreenCast with saved restore_token failed ({}); clearing token and retrying.",
+                err
+            );
+            let _ = config::update_user_config(|cfg| {
+                cfg.wayland_restore_token = None;
+            });
+            open_portal_screencast_attempt(cursor_mode, None)
+        }
+        Err(err) => Err(err),
+    }
+}
 
+fn open_portal_screencast_attempt(
+    cursor_mode: CursorMode,
+    restore_token: Option<&str>,
+) -> Result<PortalSessionInfo, CaptureError> {
     futures_executor::block_on(async move {
         let proxy = Screencast::new()
             .await
@@ -89,7 +116,7 @@ fn open_portal_screencast_with_cursor(
                 cursor_mode,
                 SourceType::Monitor.into(),
                 false,
-                saved_token.as_deref(),
+                restore_token,
                 PersistMode::ExplicitlyRevoked,
             )
             .await
@@ -105,11 +132,11 @@ fn open_portal_screencast_with_cursor(
             .map_err(|e| classify_screencast_ashpd_err("ScreenCast Start response", e))?;
 
         if let Some(new_token) = response.restore_token() {
-            let mut cfg = config::load_user_config();
-            if cfg.wayland_restore_token.as_deref() != Some(new_token) {
-                cfg.wayland_restore_token = Some(new_token.to_string());
-                let _ = config::save_user_config(&cfg);
-            }
+            let _ = config::update_user_config(|cfg| {
+                if cfg.wayland_restore_token.as_deref() != Some(new_token) {
+                    cfg.wayland_restore_token = Some(new_token.to_string());
+                }
+            });
         }
 
         let stream = response.streams().first().ok_or_else(|| {
@@ -246,9 +273,50 @@ pub fn capture_single_frame_via_screencast() -> Result<RawCapturedFrame, Capture
     result
 }
 
+/// Resolves stream-local `(rel_x, rel_y)` coordinates for `region` inside a PipeWire monitor
+/// stream of size `(src_w, src_h)` located at global desktop origin `stream_origin`.
+///
+/// Prefers translating global coordinates by `-stream_origin` (`region.x - stream_origin.0`),
+/// while gracefully handling monitor-local `(0, 0)` screenshot regions when a portal screenshot
+/// did not report global monitor offsets.
+pub(crate) fn compute_stream_crop_offset(
+    region: RecordingRegion,
+    stream_origin: (i32, i32),
+    src_w: u32,
+    src_h: u32,
+) -> (i32, i32) {
+    let translated = (
+        region.x.saturating_sub(stream_origin.0),
+        region.y.saturating_sub(stream_origin.1),
+    );
+    if stream_origin == (0, 0) || src_w == 0 || src_h == 0 {
+        return translated;
+    }
+
+    let overlap_area = |(rx, ry): (i32, i32)| -> u64 {
+        let x0 = rx.clamp(0, src_w as i32);
+        let y0 = ry.clamp(0, src_h as i32);
+        let x1 = rx
+            .saturating_add(region.width as i32)
+            .clamp(x0, src_w as i32);
+        let y1 = ry
+            .saturating_add(region.height as i32)
+            .clamp(y0, src_h as i32);
+        ((x1 - x0) as u64) * ((y1 - y0) as u64)
+    };
+
+    let raw = (region.x, region.y);
+    if overlap_area(translated) >= overlap_area(raw) {
+        translated
+    } else {
+        raw
+    }
+}
+
 /// Native Wayland PipeWire region capturer implementing [`FrameCapturer`].
 pub struct WaylandPipeWireCapturer {
     region: RecordingRegion,
+    stream_origin: (i32, i32),
     slot: Arc<SharedFrameSlot>,
     pw_quit_tx: Option<pw::channel::Sender<()>>,
     pw_thread: Option<JoinHandle<()>>,
@@ -258,6 +326,7 @@ pub struct WaylandPipeWireCapturer {
 impl WaylandPipeWireCapturer {
     pub fn new(region: RecordingRegion) -> Result<Self, String> {
         let portal = open_portal_screencast()?;
+        let stream_origin = portal.position;
 
         let slot = Arc::new(SharedFrameSlot {
             state: Mutex::new(LatestFrame {
@@ -329,6 +398,7 @@ impl WaylandPipeWireCapturer {
 
         Ok(Self {
             region,
+            stream_origin,
             slot,
             pw_quit_tx: Some(quit_tx),
             pw_thread: Some(pw_thread),
@@ -392,10 +462,12 @@ impl FrameCapturer for WaylandPipeWireCapturer {
 
         let src_w = guard.width as usize;
         let src_h = guard.height as usize;
+        let (rel_x, rel_y) =
+            compute_stream_crop_offset(self.region, self.stream_origin, guard.width, guard.height);
 
         // Fast path: full-frame exact size match (common for Full Screen recording).
-        if self.region.x == 0
-            && self.region.y == 0
+        if rel_x == 0
+            && rel_y == 0
             && dst_w == src_w
             && dst_h == src_h
             && guard.rgba.len() >= expected
@@ -405,19 +477,21 @@ impl FrameCapturer for WaylandPipeWireCapturer {
         }
 
         // Cropped region path: copy intersecting rows, zero-fill any out-of-bounds edges.
-        let crop_x = self.region.x.max(0) as usize;
-        let crop_y = self.region.y.max(0) as usize;
-        let copy_w = dst_w.min(src_w.saturating_sub(crop_x));
-        let copy_h = dst_h.min(src_h.saturating_sub(crop_y));
+        let src_x = rel_x.max(0) as usize;
+        let src_y = rel_y.max(0) as usize;
+        let dst_x = (-rel_x).max(0) as usize;
+        let dst_y = (-rel_y).max(0) as usize;
+        let copy_w = dst_w.saturating_sub(dst_x).min(src_w.saturating_sub(src_x));
+        let copy_h = dst_h.saturating_sub(dst_y).min(src_h.saturating_sub(src_y));
 
         if copy_w < dst_w || copy_h < dst_h {
             rgba_out.fill(0);
         }
 
         for row in 0..copy_h {
-            let src_start = ((crop_y + row) * src_w + crop_x) * 4;
+            let src_start = ((src_y + row) * src_w + src_x) * 4;
             let src_end = src_start + copy_w * 4;
-            let dst_start = row * dst_w * 4;
+            let dst_start = ((dst_y + row) * dst_w + dst_x) * 4;
             let dst_end = dst_start + copy_w * 4;
             if src_end <= guard.rgba.len() && dst_end <= rgba_out.len() {
                 rgba_out[dst_start..dst_end].copy_from_slice(&guard.rgba[src_start..src_end]);
@@ -859,4 +933,48 @@ fn run_pipewire_loop(
     }
 
     mainloop.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_stream_crop_offset_multi_monitor() {
+        // Secondary right monitor at (1920, 0): global region (2120, 100, 800, 600) -> local (200, 100)
+        let right_reg = RecordingRegion {
+            x: 2120,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(
+            compute_stream_crop_offset(right_reg, (1920, 0), 1920, 1080),
+            (200, 100)
+        );
+
+        // Secondary left monitor at (-1920, 0): global region (-1720, 50, 1800, 900) -> local (200, 50)
+        let left_reg = RecordingRegion {
+            x: -1720,
+            y: 50,
+            width: 1800,
+            height: 900,
+        };
+        assert_eq!(
+            compute_stream_crop_offset(left_reg, (-1920, 0), 1920, 1080),
+            (200, 50)
+        );
+
+        // Monitor-local portal screenshot fallback (monitor_x=0) while ScreenCast reports (1920, 0)
+        let local_reg = RecordingRegion {
+            x: 200,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(
+            compute_stream_crop_offset(local_reg, (1920, 0), 1920, 1080),
+            (200, 100)
+        );
+    }
 }

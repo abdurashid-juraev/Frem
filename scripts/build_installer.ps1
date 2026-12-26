@@ -110,8 +110,13 @@ Write-Host "[+] Inno Setup topildi: $isccPath" -ForegroundColor Green
 
 # 4. Installer yaratish
 Write-Host "`n[*] Professional Setup.exe yaratilmoqda..." -ForegroundColor Cyan
+$cargoTomlRaw = Get-Content (Join-Path $rootDir "Cargo.toml") -Raw
+$pkgVersion = "0.2.0"
+if ($cargoTomlRaw -match '(?m)^version\s*=\s*"([^"]+)"') {
+    $pkgVersion = $Matches[1]
+}
 $issFile = Join-Path $scriptDir "installer.iss"
-& "$isccPath" "$issFile"
+& "$isccPath" "/DMyAppVersion=$pkgVersion" "$issFile"
 
 $distDir = Join-Path $rootDir "dist"
 $setupItem = Get-ChildItem -Path $distDir -Filter "Frem-Setup-*.exe" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1

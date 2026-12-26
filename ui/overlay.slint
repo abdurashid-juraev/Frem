@@ -323,10 +323,12 @@ export component OverlayWindow inherits Window {
         height: 100%;
         mouse-cursor: root.cursor-name == "crosshair" ? crosshair : (
             root.cursor-name == "move" ? move : (
-                root.cursor-name == "nwse-resize" ? nwse-resize : (
-                    root.cursor-name == "nesw-resize" ? nesw-resize : (
-                        root.cursor-name == "ns-resize" ? ns-resize : (
-                            root.cursor-name == "ew-resize" ? ew-resize : default
+                root.cursor-name == "text" ? text : (
+                    root.cursor-name == "nwse-resize" ? nwse-resize : (
+                        root.cursor-name == "nesw-resize" ? nesw-resize : (
+                            root.cursor-name == "ns-resize" ? ns-resize : (
+                                root.cursor-name == "ew-resize" ? ew-resize : default
+                            )
                         )
                     )
                 )
@@ -341,10 +343,6 @@ export component OverlayWindow inherits Window {
             } else if (event.kind == PointerEventKind.move) {
                 root.touch-event("move", self.mouse-x, self.mouse-y, { control: event.modifiers.control, shift: event.modifiers.shift, alt: event.modifiers.alt }, self.pressed);
             }
-        }
-
-        moved => {
-            root.touch-event("move", self.mouse-x, self.mouse-y, { control: false, shift: false, alt: false }, self.pressed);
         }
 
         scroll-event(event) => {
@@ -1197,14 +1195,7 @@ export component OverlayWindow inherits Window {
                             height: 100%;
                             mouse-cursor: pointer;
                             pointer-event(ev) => {
-                                if (self.pressed || ev.kind == PointerEventKind.down) {
-                                    root.thickness-set(round(
-                                        root.thickness-min + clamp(self.mouse-x / self.width, 0.0, 1.0) * (root.thickness-max - root.thickness-min)
-                                    ));
-                                }
-                            }
-                            moved => {
-                                if (self.pressed) {
+                                if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
                                     root.thickness-set(round(
                                         root.thickness-min + clamp(self.mouse-x / self.width, 0.0, 1.0) * (root.thickness-max - root.thickness-min)
                                     ));
@@ -1367,16 +1358,7 @@ export component OverlayWindow inherits Window {
 
                     sv-touch := TouchArea {
                         pointer-event(ev) => {
-                            if (self.pressed || ev.kind == PointerEventKind.down) {
-                                root.custom-color-hsv-changed(
-                                    root.picker-h,
-                                    clamp(self.mouse-x / self.width, 0.0, 1.0),
-                                    clamp(1.0 - self.mouse-y / self.height, 0.0, 1.0)
-                                );
-                            }
-                        }
-                        moved => {
-                            if (self.pressed) {
+                            if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
                                 root.custom-color-hsv-changed(
                                     root.picker-h,
                                     clamp(self.mouse-x / self.width, 0.0, 1.0),
@@ -1406,16 +1388,7 @@ export component OverlayWindow inherits Window {
 
                     hue-touch := TouchArea {
                         pointer-event(ev) => {
-                            if (self.pressed || ev.kind == PointerEventKind.down) {
-                                root.custom-color-hsv-changed(
-                                    clamp(self.mouse-x / self.width, 0.0, 1.0) * 359.9,
-                                    root.picker-s,
-                                    root.picker-v
-                                );
-                            }
-                        }
-                        moved => {
-                            if (self.pressed) {
+                            if (ev.kind == PointerEventKind.down || (ev.kind == PointerEventKind.move && self.pressed)) {
                                 root.custom-color-hsv-changed(
                                     clamp(self.mouse-x / self.width, 0.0, 1.0) * 359.9,
                                     root.picker-s,
@@ -1637,11 +1610,6 @@ export component RecordingBar inherits Window {
                             root.drag-event("move", self.mouse-x, self.mouse-y);
                         }
                     }
-                    moved => {
-                        if (self.pressed) {
-                            root.drag-event("move", self.mouse-x, self.mouse-y);
-                        }
-                    }
                 }
 
                 HorizontalLayout {
@@ -1794,11 +1762,6 @@ export component RecordingBar inherits Window {
                         } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                             root.drag-event("up", self.mouse-x, self.mouse-y);
                         } else if (event.kind == PointerEventKind.move && self.pressed) {
-                            root.drag-event("move", self.mouse-x, self.mouse-y);
-                        }
-                    }
-                    moved => {
-                        if (self.pressed) {
                             root.drag-event("move", self.mouse-x, self.mouse-y);
                         }
                     }

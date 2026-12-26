@@ -298,7 +298,7 @@ fn position_and_show_overlay(overlay: &OverlayWindow, x: i32, y: i32, width: u32
         #[cfg(target_os = "windows")]
         windows_platform::setup_overlay_window(overlay.window());
         #[cfg(target_os = "linux")]
-        linux_desktop::setup_x11_overlay_window();
+        linux_desktop::setup_x11_overlay_window_for(overlay.window());
     }
 }
 
@@ -360,7 +360,7 @@ fn capture_with_retry() -> Result<capture::CapturedFrame, capture::CaptureError>
     Ok(capture::frame_from_raw(capture_raw_with_retry()?))
 }
 
-fn show_error_dialog(title: &str, message: &str) {
+fn show_error_dialog_blocking(title: &str, message: &str) {
     eprintln!("{}: {}", title, message);
     MessageDialog::new()
         .set_title(title)
@@ -368,6 +368,33 @@ fn show_error_dialog(title: &str, message: &str) {
         .set_buttons(MessageButtons::Ok)
         .set_level(MessageLevel::Error)
         .show();
+}
+
+/// Non-blocking error dialog safe to call from the Slint UI event loop without freezing it.
+fn show_error_dialog_async(title: &str, message: &str) {
+    show_error_dialog_async_then(title, message, false);
+}
+
+/// Non-blocking error dialog that optionally quits the Slint event loop after dismissal.
+fn show_error_dialog_async_then(title: &str, message: &str, quit_after: bool) {
+    eprintln!("{}: {}", title, message);
+    let title = title.to_string();
+    let message = message.to_string();
+    let _ = std::thread::Builder::new()
+        .name("frem-err-dialog".into())
+        .spawn(move || {
+            MessageDialog::new()
+                .set_title(&title)
+                .set_description(&message)
+                .set_buttons(MessageButtons::Ok)
+                .set_level(MessageLevel::Error)
+                .show();
+            if quit_after {
+                let _ = slint::invoke_from_event_loop(|| {
+                    let _ = slint::quit_event_loop();
+                });
+            }
+        });
 }
 
 fn show_info_notification(title: &str, message: &str) {
@@ -550,6 +577,10 @@ fn trigger_capture_async(
                 }
                 #[cfg(target_os = "windows")]
                 windows_platform::setup_overlay_window(overlay.window());
+                #[cfg(target_os = "linux")]
+                if !linux_desktop::is_wayland_session() {
+                    linux_desktop::setup_x11_overlay_window_for(overlay.window());
+                }
             });
         });
         return;
@@ -586,7 +617,7 @@ fn trigger_capture_async(
                         if e.is_canceled() {
                             eprintln!("Frem: Screen capture canceled by user.");
                         } else {
-                            show_error_dialog("Frem — Capture Failed", &e.user_message());
+                            show_error_dialog_async("Frem — Capture Failed", &e.user_message());
                         }
                     }
                 }
@@ -622,7 +653,7 @@ fn perform_capture(
             if e.is_canceled() {
                 eprintln!("Frem: Screen capture canceled by user.");
             } else {
-                show_error_dialog("Frem — Capture Failed", &e.user_message());
+                show_error_dialog_blocking("Frem — Capture Failed", &e.user_message());
             }
             false
         }
@@ -653,7 +684,7 @@ fn perform_full_capture() {
                     );
                 }
                 (Err(ce), Ok(path)) => {
-                    show_error_dialog(
+                    show_error_dialog_blocking(
                         "Frem — Partial Capture Warning",
                         &format!(
                             "Saved to {}, but failed to copy to clipboard:\n{}",
@@ -663,13 +694,13 @@ fn perform_full_capture() {
                     );
                 }
                 (Ok(()), Err(se)) => {
-                    show_error_dialog(
+                    show_error_dialog_blocking(
                         "Frem — Partial Capture Warning",
                         &format!("Copied to clipboard, but failed to save file:\n{}", se),
                     );
                 }
                 (Err(ce), Err(se)) => {
-                    show_error_dialog(
+                    show_error_dialog_blocking(
                         "Frem — Full Capture Failed",
                         &format!("Clipboard error: {}\nSave error: {}", ce, se),
                     );
@@ -680,7 +711,7 @@ fn perform_full_capture() {
             if e.is_canceled() {
                 eprintln!("Frem: Full screen capture canceled by user.");
             } else {
-                show_error_dialog("Frem — Full Capture Failed", &e.user_message());
+                show_error_dialog_blocking("Frem — Full Capture Failed", &e.user_message());
             }
         }
     }
@@ -721,25 +752,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         CliAction::Area => {
             if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::CaptureArea) {
-                show_error_dialog("Frem — Daemon Error", &e);
+                show_error_dialog_blocking("Frem — Daemon Error", &e);
             }
             return Ok(());
         }
         CliAction::Full => {
             if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::CaptureFull) {
-                show_error_dialog("Frem — Daemon Error", &e);
+                show_error_dialog_blocking("Frem — Daemon Error", &e);
             }
             return Ok(());
         }
         CliAction::RecordArea => {
             if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::RecordArea) {
-                show_error_dialog("Frem — Daemon Error", &e);
+                show_error_dialog_blocking("Frem — Daemon Error", &e);
             }
             return Ok(());
         }
         CliAction::RecordFull => {
             if let Err(e) = spawn_detached_daemon_and_send(IpcCommand::RecordFull) {
-                show_error_dialog("Frem — Daemon Error", &e);
+                show_error_dialog_blocking("Frem — Daemon Error", &e);
             }
             return Ok(());
         }
@@ -765,12 +796,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let is_oneshot = cli_action == CliAction::Oneshot;
-    if !is_oneshot
-        && daemon::check_or_signal_existing_instance(IpcCommand::Ping)
-            == DaemonInitResult::AlreadyRunningSignaled
-    {
-        println!("Frem daemon is already running.");
-        return Ok(());
+    if !is_oneshot {
+        match daemon::check_or_signal_existing_instance(IpcCommand::Ping) {
+            DaemonInitResult::AlreadyRunningSignaled => {
+                println!("Frem daemon is already running.");
+                return Ok(());
+            }
+            DaemonInitResult::BindFailed(err) => {
+                eprintln!("Frem: Failed to bind daemon IPC socket: {}", err);
+                return Err(format!("Failed to bind Frem daemon IPC socket: {}", err).into());
+            }
+            DaemonInitResult::PrimaryInstance => {}
+        }
     }
 
     let _daemon_state = if is_oneshot {
@@ -796,6 +833,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pending_text_pos: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
     let recorder_ctrl = Arc::new(RecorderController::new());
     let quit_after_save = Arc::new(AtomicBool::new(false));
+    let save_dialog_open = Arc::new(AtomicBool::new(false));
     let cancel_confirm_open = Arc::new(AtomicBool::new(false));
     let cancel_confirm_was_paused = Arc::new(AtomicBool::new(false));
     let overlay_weak = overlay.as_weak();
@@ -920,147 +958,131 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 run_guarded("stop_recording_and_save", || {
                     match handle.finalize_for_save() {
                         Ok((summary, saving_guard)) => {
+                            let _guard = saving_guard;
+                            let _ = slint::invoke_from_event_loop(move || {
+                                run_guarded("destroy_rec_ui_before_save", &destroy_ui_ok);
+                            });
+
                             if ask_save_dialog {
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    let _guard = saving_guard;
-                                    run_guarded("save_recording_dialog", || {
-                                        destroy_ui_ok();
-                                        daemon::set_recording_active(false);
+                                let initial_dir = last_save_dir
+                                    .lock()
+                                    .clone()
+                                    .unwrap_or_else(config::default_video_save_dir);
+                                let chosen = rfd::FileDialog::new()
+                                    .set_title("Save Recording As")
+                                    .set_directory(initial_dir)
+                                    .set_file_name(config::default_recording_filename())
+                                    .add_filter("MP4 Video (*.mp4)", &["mp4"])
+                                    .save_file();
 
-                                        let initial_dir = last_save_dir
-                                            .lock()
-                                            .clone()
-                                            .unwrap_or_else(config::default_video_save_dir);
-                                        let chosen = rfd::FileDialog::new()
-                                            .set_title("Save Recording As")
-                                            .set_directory(initial_dir)
-                                            .set_file_name(config::default_recording_filename())
-                                            .add_filter("MP4 Video (*.mp4)", &["mp4"])
-                                            .save_file();
-
-                                        if let Some(selected) = chosen {
-                                            let target_path =
-                                                config::ensure_mp4_extension(&selected);
-                                            if let Some(parent) = target_path.parent() {
-                                                if !parent.as_os_str().is_empty() {
-                                                    *last_save_dir.lock() =
-                                                        Some(parent.to_path_buf());
-                                                }
-                                            }
-                                            match recorder::move_temp_recording(
-                                                &summary.temp_path,
-                                                &target_path,
-                                            ) {
-                                                Ok(()) => {
-                                                    show_info_notification(
-                                                        "Frem — Recording Saved",
-                                                        &format!(
-                                                            "Saved {} ({}, {} frames)",
-                                                            target_path.display(),
-                                                            recorder::format_duration_ms(
-                                                                summary.duration.as_millis() as u64
-                                                            ),
-                                                            summary.frame_count
-                                                        ),
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    show_error_dialog(
-                                                    "Frem — Save Recording Failed",
-                                                    &format!(
-                                                        "{}\n\nTemporary recording preserved at:\n{}",
-                                                        e,
-                                                        summary.temp_path.display()
-                                                    ),
-                                                );
-                                                }
-                                            }
-                                        } else {
-                                            // User canceled Save As: preserve recording via collision-safe auto-save.
-                                            match recorder::move_temp_recording_unique_in_dir(
-                                                &summary.temp_path,
-                                                &config::default_video_save_dir(),
-                                                &config::default_recording_filename(),
-                                            ) {
-                                                Ok(fallback_path) => {
-                                                    show_info_notification(
-                                                        "Frem — Recording Auto-Saved",
-                                                        &format!(
-                                                            "Save dialog canceled; saved to {}",
-                                                            fallback_path.display()
-                                                        ),
-                                                    );
-                                                }
-                                                Err(_) => {
-                                                    let _ =
-                                                        std::fs::remove_file(&summary.temp_path);
-                                                }
-                                            }
+                                if let Some(selected) = chosen {
+                                    let target_path = config::ensure_mp4_extension(&selected);
+                                    if let Some(parent) = target_path.parent() {
+                                        if !parent.as_os_str().is_empty() {
+                                            *last_save_dir.lock() = Some(parent.to_path_buf());
                                         }
-
-                                        if is_oneshot || quit_after_save_ok.load(Ordering::SeqCst) {
-                                            let _ = slint::quit_event_loop();
-                                        }
-                                    });
-                                    drop(_guard);
-                                });
-                            } else {
-                                let move_res = recorder::move_temp_recording_unique_in_dir(
-                                    &summary.temp_path,
-                                    &config::default_video_save_dir(),
-                                    &config::default_recording_filename(),
-                                );
-
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    let _guard = saving_guard;
-                                    run_guarded("save_recording_notify", || {
-                                        destroy_ui_ok();
-                                        daemon::set_recording_active(false);
-
-                                        match move_res {
-                                            Ok(target_path) => {
-                                                show_info_notification(
-                                                    "Frem — Recording Saved",
-                                                    &format!(
-                                                        "Saved {} ({}, {} frames)",
-                                                        target_path.display(),
-                                                        recorder::format_duration_ms(
-                                                            summary.duration.as_millis() as u64
-                                                        ),
-                                                        summary.frame_count
+                                    }
+                                    match recorder::move_temp_recording(
+                                        &summary.temp_path,
+                                        &target_path,
+                                    ) {
+                                        Ok(()) => {
+                                            show_info_notification(
+                                                "Frem — Recording Saved",
+                                                &format!(
+                                                    "Saved {} ({}, {} frames)",
+                                                    target_path.display(),
+                                                    recorder::format_duration_ms(
+                                                        summary.duration.as_millis() as u64
                                                     ),
-                                                );
-                                            }
-                                            Err(e) => {
-                                                // Keep temp_path intact so user never loses their recording.
-                                                show_error_dialog(
-                                                    "Frem — Save Recording Failed",
-                                                    &format!(
+                                                    summary.frame_count
+                                                ),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            show_error_dialog_blocking(
+                                                "Frem — Save Recording Failed",
+                                                &format!(
                                                     "{}\n\nTemporary recording preserved at:\n{}",
                                                     e,
                                                     summary.temp_path.display()
                                                 ),
-                                                );
-                                            }
+                                            );
                                         }
+                                    }
+                                } else {
+                                    // User canceled Save As: preserve recording via collision-safe auto-save.
+                                    match recorder::move_temp_recording_unique_in_dir(
+                                        &summary.temp_path,
+                                        &config::default_video_save_dir(),
+                                        &config::default_recording_filename(),
+                                    ) {
+                                        Ok(fallback_path) => {
+                                            show_info_notification(
+                                                "Frem — Recording Auto-Saved",
+                                                &format!(
+                                                    "Save dialog canceled; saved to {}",
+                                                    fallback_path.display()
+                                                ),
+                                            );
+                                        }
+                                        Err(_) => {
+                                            let _ = std::fs::remove_file(&summary.temp_path);
+                                        }
+                                    }
+                                }
+                            } else {
+                                match recorder::move_temp_recording_unique_in_dir(
+                                    &summary.temp_path,
+                                    &config::default_video_save_dir(),
+                                    &config::default_recording_filename(),
+                                ) {
+                                    Ok(target_path) => {
+                                        show_info_notification(
+                                            "Frem — Recording Saved",
+                                            &format!(
+                                                "Saved {} ({}, {} frames)",
+                                                target_path.display(),
+                                                recorder::format_duration_ms(
+                                                    summary.duration.as_millis() as u64
+                                                ),
+                                                summary.frame_count
+                                            ),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        // Keep temp_path intact so user never loses their recording.
+                                        show_error_dialog_blocking(
+                                            "Frem — Save Recording Failed",
+                                            &format!(
+                                                "{}\n\nTemporary recording preserved at:\n{}",
+                                                e,
+                                                summary.temp_path.display()
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
 
-                                        if is_oneshot || quit_after_save_ok.load(Ordering::SeqCst) {
-                                            let _ = slint::quit_event_loop();
-                                        }
-                                    });
-                                    drop(_guard);
+                            drop(_guard);
+                            daemon::set_recording_active(false);
+                            if is_oneshot || quit_after_save_ok.load(Ordering::SeqCst) {
+                                let _ = slint::invoke_from_event_loop(|| {
+                                    let _ = slint::quit_event_loop();
                                 });
                             }
                         }
                         Err(e) => {
                             let _ = slint::invoke_from_event_loop(move || {
-                                destroy_ui_err();
-                                daemon::set_recording_active(false);
-                                show_error_dialog("Frem — Recording Failed", &e);
-                                if is_oneshot || quit_after_save_err.load(Ordering::SeqCst) {
-                                    let _ = slint::quit_event_loop();
-                                }
+                                run_guarded("destroy_rec_ui_on_err", &destroy_ui_err);
                             });
+                            daemon::set_recording_active(false);
+                            show_error_dialog_blocking("Frem — Recording Failed", &e);
+                            if is_oneshot || quit_after_save_err.load(Ordering::SeqCst) {
+                                let _ = slint::invoke_from_event_loop(|| {
+                                    let _ = slint::quit_event_loop();
+                                });
+                            }
                         }
                     }
                 });
@@ -1587,13 +1609,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                         handle.cancel();
                                                     });
                                                 }
-                                                show_error_dialog(
+                                                show_error_dialog_async_then(
                                                     "Frem — Recording Interrupted",
                                                     &err,
+                                                    is_oneshot,
                                                 );
-                                                if is_oneshot {
-                                                    let _ = slint::quit_event_loop();
-                                                }
                                             }
                                             return;
                                         }
@@ -1641,12 +1661,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Err(e) => {
                         daemon::set_recording_active(false);
-                        let _ = slint::invoke_from_event_loop(move || {
-                            show_error_dialog("Frem — Recording Failed", &e);
-                            if is_oneshot {
-                                let _ = slint::quit_event_loop();
-                            }
-                        });
+                        show_error_dialog_async_then("Frem — Recording Failed", &e, is_oneshot);
                     }
                 }
             });
@@ -1778,7 +1793,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         match recorder::active_monitor_region() {
                             Ok(region) => start_rec(region, None),
-                            Err(e) => show_error_dialog("Frem — Recording Failed", &e),
+                            Err(e) => show_error_dialog_async("Frem — Recording Failed", &e),
                         }
                     });
                 });
@@ -1903,7 +1918,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match res {
                     Ok(()) => dismiss(),
                     Err(e) => {
-                        show_error_dialog(
+                        show_error_dialog_async(
                             "Frem — Copy Failed",
                             &format!("Could not copy image to clipboard:\n{}", e),
                         );
@@ -1913,20 +1928,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // Save action (Ctrl+S or Save button)
+    // Save action (Ctrl+S or Save button) — runs FileDialog off the Slint UI thread
     let save_action = {
         let state_lock = state_lock.clone();
         let overlay_weak = overlay_weak.clone();
         let last_save_dir = last_save_dir.clone();
         let dismiss = dismiss.clone();
         let commit_pending_text = commit_pending_text.clone();
+        let save_dialog_open = save_dialog_open.clone();
         move || {
+            if save_dialog_open.load(Ordering::SeqCst) {
+                return;
+            }
             commit_pending_text();
             let crop = {
                 let guard = state_lock.lock();
                 guard.as_ref().and_then(|s| s.get_final_crop())
             };
             if let Some(mut cropped) = crop {
+                save_dialog_open.store(true, Ordering::SeqCst);
                 // Hide overlay before opening rfd dialog so the dialog isn't obscured.
                 if let Some(overlay) = overlay_weak.upgrade() {
                     let _ = overlay.hide();
@@ -1936,48 +1956,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .lock()
                     .clone()
                     .unwrap_or_else(config::default_save_dir);
+                let last_save_dir_bg = last_save_dir.clone();
+                let overlay_weak_bg = overlay_weak.clone();
+                let dismiss_bg = dismiss.clone();
+                let save_dialog_open_bg = save_dialog_open.clone();
 
-                let dialog = rfd::FileDialog::new()
-                    .set_title("Save Screenshot As")
-                    .set_directory(initial_dir)
-                    .set_file_name(config::default_filename())
-                    .add_filter("PNG Image (*.png)", &["png"])
-                    .add_filter("JPEG Image (*.jpg, *.jpeg)", &["jpg", "jpeg"])
-                    .add_filter("BMP Image (*.bmp)", &["bmp"]);
+                let _ = std::thread::Builder::new()
+                    .name("frem-save-dialog".into())
+                    .spawn(move || {
+                        let dialog = rfd::FileDialog::new()
+                            .set_title("Save Screenshot As")
+                            .set_directory(initial_dir)
+                            .set_file_name(config::default_filename())
+                            .add_filter("PNG Image (*.png)", &["png"])
+                            .add_filter("JPEG Image (*.jpg, *.jpeg)", &["jpg", "jpeg"])
+                            .add_filter("BMP Image (*.bmp)", &["bmp"]);
 
-                if let Some(selected_path) = dialog.save_file() {
-                    let target_path = config::ensure_supported_extension(&selected_path);
-                    if let Some(parent) = target_path.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            *last_save_dir.lock() = Some(parent.to_path_buf());
-                        }
-                    }
+                        if let Some(selected_path) = dialog.save_file() {
+                            let target_path = config::ensure_supported_extension(&selected_path);
+                            if let Some(parent) = target_path.parent() {
+                                if !parent.as_os_str().is_empty() {
+                                    *last_save_dir_bg.lock() = Some(parent.to_path_buf());
+                                }
+                            }
 
-                    dismiss();
-
-                    std::thread::spawn(move || {
-                        let save_res = config::save_image_atomic(&cropped, &target_path);
-                        cropped.as_mut().zeroize();
-                        if let Err(e) = save_res {
-                            show_error_dialog(
-                                "Frem — Save Failed",
-                                &format!(
-                                    "Could not save screenshot to {}:\n{}",
-                                    target_path.display(),
-                                    e
-                                ),
-                            );
+                            let save_res = config::save_image_atomic(&cropped, &target_path);
+                            cropped.as_mut().zeroize();
+                            if let Err(e) = save_res {
+                                show_error_dialog_blocking(
+                                    "Frem — Save Failed",
+                                    &format!(
+                                        "Could not save screenshot to {}:\n{}",
+                                        target_path.display(),
+                                        e
+                                    ),
+                                );
+                            }
+                            let _ = slint::invoke_from_event_loop(move || {
+                                save_dialog_open_bg.store(false, Ordering::SeqCst);
+                                run_guarded("dismiss_after_save", &dismiss_bg);
+                            });
+                        } else {
+                            cropped.as_mut().zeroize();
+                            // User canceled the dialog: restore the overlay with existing annotations.
+                            let _ = overlay_weak_bg.upgrade_in_event_loop(move |overlay| {
+                                save_dialog_open_bg.store(false, Ordering::SeqCst);
+                                if daemon::is_overlay_active() {
+                                    let _ = overlay.show();
+                                    #[cfg(target_os = "windows")]
+                                    windows_platform::setup_overlay_window(overlay.window());
+                                }
+                            });
                         }
                     });
-                } else {
-                    cropped.as_mut().zeroize();
-                    // User canceled the dialog: restore the overlay with existing annotations.
-                    if let Some(overlay) = overlay_weak.upgrade() {
-                        let _ = overlay.show();
-                        #[cfg(target_os = "windows")]
-                        windows_platform::setup_overlay_window(overlay.window());
-                    }
-                }
             }
         }
     };
@@ -2054,9 +2085,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             run_guarded("on_fps_selected", || {
                 let fps = recorder::RecordingFps::from_u32(fps_val.max(15) as u32);
                 daemon::set_recording_fps(fps);
-                let mut cfg = config::load_user_config();
-                cfg.recording_fps = fps.as_u32();
-                let _ = config::save_user_config(&cfg);
+                let _ = config::update_user_config(|cfg| {
+                    cfg.recording_fps = fps.as_u32();
+                });
                 if let Some(ov) = overlay_weak.upgrade() {
                     ov.set_recording_fps(fps.as_u32() as i32);
                 }
@@ -2354,13 +2385,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                         }
                         SelectionMachine::Selected => {
-                            // Test resize handles first with DPI-scaled physical pixel tolerance
+                            // Test resize handles only when Tool::Select is active (matching UI handle visibility)
                             let handle_tol = geometry::dpi_scaled_tolerance(8.0, scale);
-                            if let Some(handle) = interaction::hit_test_handle(
-                                &state.selection,
-                                (phys_x, phys_y),
-                                handle_tol,
-                            ) {
+                            let resize_handle = if state.tool == Tool::Select {
+                                interaction::hit_test_handle(
+                                    &state.selection,
+                                    (phys_x, phys_y),
+                                    handle_tol,
+                                )
+                            } else {
+                                None
+                            };
+                            if let Some(handle) = resize_handle {
                                 state.machine = SelectionMachine::Resizing(handle);
                                 state.drag_start = (phys_x, phys_y);
                                 state.initial_rect = state.selection;
@@ -2431,11 +2467,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // Update hover cursor when not actively dragging
                     if !pressed && state.machine == SelectionMachine::Selected {
                         let handle_tol = geometry::dpi_scaled_tolerance(8.0, scale);
-                        let cursor = if let Some(h) = interaction::hit_test_handle(
-                            &state.selection,
-                            (phys_x, phys_y),
-                            handle_tol,
-                        ) {
+                        let resize_handle = if state.tool == Tool::Select {
+                            interaction::hit_test_handle(
+                                &state.selection,
+                                (phys_x, phys_y),
+                                handle_tol,
+                            )
+                        } else {
+                            None
+                        };
+                        let cursor = if let Some(h) = resize_handle {
                             cursor_for_handle(h)
                         } else if interaction::hit_test_selection(
                             &state.selection,
@@ -2719,8 +2760,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             };
             let mode = overlay.get_overlay_mode();
-            if mode == OverlayMode::Recording {
+            if mode == OverlayMode::Recording || overlay.get_text_editing() {
                 return;
+            }
+            {
+                let guard = state_lock.lock();
+                if guard.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.machine,
+                        SelectionMachine::Selecting
+                            | SelectionMachine::Moving
+                            | SelectionMachine::Resizing(_)
+                            | SelectionMachine::Drawing
+                    )
+                }) {
+                    return;
+                }
             }
 
             if ctrl {
@@ -2803,6 +2858,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     destroy_recording_ui();
     recorder_ctrl.cancel();
     daemon::set_recording_active(false);
+    if !is_oneshot {
+        daemon::cleanup_ipc_socket();
+    }
 
     {
         let mut guard = state_lock.lock();

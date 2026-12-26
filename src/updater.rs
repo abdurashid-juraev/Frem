@@ -7,14 +7,14 @@ use std::io::Read;
 #[cfg(target_os = "windows")]
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const GITHUB_REPO: &str = "abdurashid-juraev/frem";
 const USER_AGENT: &str = "Frem-DesktopApp";
 const AUTO_CHECK_COOLDOWN_SECS: u64 = 86400; // 24 hours
-#[cfg(target_os = "windows")]
 const MAX_REDIRECT_HOPS: usize = 5;
+const ALLOWED_API_HOSTS: &[&str] = &["api.github.com"];
 #[cfg(target_os = "windows")]
 const MAX_INSTALLER_BYTES: u64 = 200 * 1024 * 1024; // 200 MB
 #[cfg(target_os = "windows")]
@@ -25,6 +25,16 @@ const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
+
+static UPDATE_CHECK_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct UpdateCheckGuard;
+
+impl Drop for UpdateCheckGuard {
+    fn drop(&mut self) {
+        UPDATE_CHECK_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Embedded Minisign public key used to verify downloaded Windows installers.
 /// Maintainers must replace this with their production `minisign.pub` key
@@ -325,7 +335,6 @@ pub fn validate_download_url(url: &str, allowed_hosts: &[&str]) -> Result<(), St
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
     if location.starts_with("https://") {
         return Ok(location.to_string());
@@ -343,23 +352,26 @@ fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, Str
     Err("Unsupported or insecure redirect location".to_string())
 }
 
-#[cfg(target_os = "windows")]
-fn fetch_with_validated_redirects(
+fn fetch_with_validated_redirects_opts(
     initial_url: &str,
     allowed_hosts: &[&str],
     max_hops: usize,
+    timeout: std::time::Duration,
+    accept: Option<&str>,
 ) -> Result<ureq::Response, String> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(timeout)
         .build();
 
     let mut current_url = initial_url.to_string();
     for _ in 0..=max_hops {
         validate_download_url(&current_url, allowed_hosts)?;
-        let resp = agent
-            .get(&current_url)
-            .set("User-Agent", USER_AGENT)
+        let mut req = agent.get(&current_url).set("User-Agent", USER_AGENT);
+        if let Some(acc) = accept {
+            req = req.set("Accept", acc);
+        }
+        let resp = req
             .call()
             .map_err(|e| format!("HTTP request failed: {}", e))?;
 
@@ -378,6 +390,21 @@ fn fetch_with_validated_redirects(
     }
 
     Err("Too many redirects".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn fetch_with_validated_redirects(
+    initial_url: &str,
+    allowed_hosts: &[&str],
+    max_hops: usize,
+) -> Result<ureq::Response, String> {
+    fetch_with_validated_redirects_opts(
+        initial_url,
+        allowed_hosts,
+        max_hops,
+        std::time::Duration::from_secs(30),
+        None,
+    )
 }
 
 /// Verifies an in-memory payload against a Minisign public key and detached signature.
@@ -489,43 +516,23 @@ fn download_to_file_limited(
 }
 
 fn show_dialog(
-    use_event_loop: bool,
+    _use_event_loop: bool,
     title: &str,
     description: &str,
     buttons: MessageButtons,
     level: MessageLevel,
 ) -> MessageDialogResult {
-    let title = title.to_string();
-    let description = description.to_string();
-
-    if !use_event_loop {
-        return MessageDialog::new()
-            .set_title(&title)
-            .set_description(&description)
-            .set_buttons(buttons)
-            .set_level(level)
-            .show();
-    }
-
-    let (tx, rx) = mpsc::sync_channel(1);
-    let dispatched = slint::invoke_from_event_loop(move || {
-        let res = MessageDialog::new()
-            .set_title(&title)
-            .set_description(&description)
-            .set_buttons(buttons)
-            .set_level(level)
-            .show();
-        let _ = tx.send(res);
-    });
-
-    if dispatched.is_err() {
-        return MessageDialogResult::Cancel;
-    }
-
-    rx.recv().unwrap_or(MessageDialogResult::Cancel)
+    // Runs directly on the caller's background updater thread (or CLI main thread in
+    // `--check-updates`) so modal prompts NEVER freeze the Slint UI event loop.
+    MessageDialog::new()
+        .set_title(title)
+        .set_description(description)
+        .set_buttons(buttons)
+        .set_level(level)
+        .show()
 }
 
-/// Checks for updates against GitHub Releases API using the Slint UI thread for dialogs.
+/// Checks for updates against GitHub Releases API without blocking the Slint UI thread.
 pub fn check_for_updates(interactive: bool) {
     check_for_updates_with_mode(interactive, true);
 }
@@ -536,6 +543,11 @@ pub fn check_for_updates_direct(interactive: bool) {
 }
 
 fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
+    if UPDATE_CHECK_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let _check_guard = UpdateCheckGuard;
+
     if is_updater_disabled() {
         if interactive {
             show_dialog(
@@ -556,15 +568,13 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
         GITHUB_REPO
     );
 
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(std::time::Duration::from_secs(10))
-        .build();
-    let response = agent
-        .get(&api_url)
-        .set("User-Agent", USER_AGENT)
-        .set("Accept", "application/vnd.github.v3+json")
-        .call();
+    let response = fetch_with_validated_redirects_opts(
+        &api_url,
+        ALLOWED_API_HOSTS,
+        MAX_REDIRECT_HOPS,
+        std::time::Duration::from_secs(10),
+        Some("application/vnd.github.v3+json"),
+    );
 
     let json: serde_json::Value = match response {
         Ok(resp) => match resp.into_json() {

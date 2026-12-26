@@ -152,11 +152,18 @@ jobs:
 
           & powershell -ExecutionPolicy Bypass -File .\scripts\make_icon.ps1
 
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $pkgVersion = $Matches[1]
+          } else {
+            throw "Failed to parse version from Cargo.toml"
+          }
+
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           if (Test-Path $iscc) {
-            & $iscc scripts\installer.iss
+            & $iscc "/DMyAppVersion=$pkgVersion" scripts\installer.iss
           } else {
-            iscc scripts\installer.iss
+            iscc "/DMyAppVersion=$pkgVersion" scripts\installer.iss
           }
 
           if (-not (Test-Path dist)) { New-Item -ItemType Directory -Path dist | Out-Null }

@@ -28,6 +28,8 @@ pub fn map_cyrillic_to_qwerty(c: char) -> char {
         'ь' | 'Ь' | 'ғ' | 'Ғ' => 'm',
         // B: Russian & Uzbek 'и', 'И'
         'и' | 'И' => 'b',
+        // T: Russian & Uzbek 'е', 'Е'
+        'е' | 'Е' => 't',
 
         // Standard Latin uppercase to lowercase normalization
         'A'..='Z' => c.to_ascii_lowercase(),
@@ -62,6 +64,7 @@ mod tests {
         assert_eq!(map_cyrillic_to_qwerty('к'), 'r');
         assert_eq!(map_cyrillic_to_qwerty('ь'), 'm');
         assert_eq!(map_cyrillic_to_qwerty('и'), 'b');
+        assert_eq!(map_cyrillic_to_qwerty('е'), 't');
     }
 
     #[test]
@@ -76,6 +79,7 @@ mod tests {
         assert_eq!(map_cyrillic_to_qwerty('К'), 'r');
         assert_eq!(map_cyrillic_to_qwerty('Ь'), 'm');
         assert_eq!(map_cyrillic_to_qwerty('И'), 'b');
+        assert_eq!(map_cyrillic_to_qwerty('Е'), 't');
     }
 
     #[test]

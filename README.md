@@ -35,7 +35,7 @@ sudo apt-get install -y \
   libgtk-3-dev libayatana-appindicator3-dev \
   libx11-dev libxcb1-dev libxrandr-dev libxfixes-dev \
   libxcursor-dev libxi-dev libfontconfig1-dev \
-  libxkbcommon-dev libwayland-dev
+  libxkbcommon-dev libwayland-dev libpipewire-0.3-dev libclang-dev
 ```
 
 #### Build & Install

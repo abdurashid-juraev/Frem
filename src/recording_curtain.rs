@@ -1043,12 +1043,21 @@ mod linux_wl {
         })
     }
 
+    struct WlOutputEntry {
+        output: wl_output::WlOutput,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    }
+
     struct WlState {
         compositor: Option<wl_compositor::WlCompositor>,
         shm: Option<wl_shm::WlShm>,
         layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
         seat: Option<wl_seat::WlSeat>,
         pointer: Option<wl_pointer::WlPointer>,
+        outputs: Vec<WlOutputEntry>,
 
         curtain_surface: Option<wl_surface::WlSurface>,
         curtain_layer: Option<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
@@ -1119,6 +1128,22 @@ mod linux_wl {
                             qh,
                             (),
                         ));
+                    }
+                    "wl_output" => {
+                        let idx = state.outputs.len();
+                        let out = registry.bind::<wl_output::WlOutput, _, _>(
+                            name,
+                            version.min(4),
+                            qh,
+                            idx,
+                        );
+                        state.outputs.push(WlOutputEntry {
+                            output: out,
+                            x: 0,
+                            y: 0,
+                            width: 0,
+                            height: 0,
+                        });
                     }
                     _ => {}
                 }
@@ -1198,15 +1223,41 @@ mod linux_wl {
         }
     }
 
-    impl Dispatch<wl_output::WlOutput, ()> for WlState {
+    impl Dispatch<wl_output::WlOutput, usize> for WlState {
         fn event(
-            _: &mut Self,
+            state: &mut Self,
             _: &wl_output::WlOutput,
-            _: wl_output::Event,
-            _: &(),
+            event: wl_output::Event,
+            idx: &usize,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
+            let Some(entry) = state.outputs.get_mut(*idx) else {
+                return;
+            };
+            match event {
+                wl_output::Event::Geometry { x, y, .. } => {
+                    entry.x = x;
+                    entry.y = y;
+                }
+                wl_output::Event::Mode {
+                    flags,
+                    width,
+                    height,
+                    ..
+                } => {
+                    if let WEnum::Value(mode_flags) = flags {
+                        if mode_flags.contains(wl_output::Mode::Current) {
+                            entry.width = width;
+                            entry.height = height;
+                        }
+                    } else if entry.width == 0 {
+                        entry.width = width;
+                        entry.height = height;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -1525,6 +1576,7 @@ mod linux_wl {
             layer_shell: None,
             seat: None,
             pointer: None,
+            outputs: Vec::new(),
             curtain_surface: None,
             curtain_layer: None,
             curtain_configured: false,
@@ -1563,11 +1615,34 @@ mod linux_wl {
             return;
         }
 
+        // Match target wl_output on multi-monitor setups so both curtain and control bar
+        // map onto the recorded monitor rather than whichever output currently has focus.
+        let target_output: Option<wl_output::WlOutput> = if wl.outputs.len() > 1 {
+            wl.outputs
+                .iter()
+                .find(|o| o.x == geom.monitor_x && o.y == geom.monitor_y)
+                .or_else(|| {
+                    let cx = geom.monitor_x.saturating_add((geom.monitor_w / 2) as i32);
+                    let cy = geom.monitor_y.saturating_add((geom.monitor_h / 2) as i32);
+                    wl.outputs.iter().find(|o| {
+                        o.width > 0
+                            && o.height > 0
+                            && cx >= o.x
+                            && cy >= o.y
+                            && cx < o.x.saturating_add(o.width)
+                            && cy < o.y.saturating_add(o.height)
+                    })
+                })
+                .map(|o| o.output.clone())
+        } else {
+            wl.outputs.first().map(|o| o.output.clone())
+        };
+
         // 1. Create Layer::Top fullscreen curtain surface
         let curtain_surf = compositor.create_surface(&qh, ());
         let curtain_layer = layer_shell.get_layer_surface(
             &curtain_surf,
-            None,
+            target_output.as_ref(),
             zwlr_layer_shell_v1::Layer::Top,
             "frem-recording-curtain".to_string(),
             &qh,
@@ -1647,7 +1722,7 @@ mod linux_wl {
         let bar_surf = compositor.create_surface(&qh, ());
         let bar_layer = layer_shell.get_layer_surface(
             &bar_surf,
-            None,
+            target_output.as_ref(),
             zwlr_layer_shell_v1::Layer::Overlay,
             "frem-recording-bar".to_string(),
             &qh,

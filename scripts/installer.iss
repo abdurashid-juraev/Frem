@@ -1,6 +1,8 @@
 ; Script generated for Frem Professional Installer
 #define MyAppName "Frem"
-#define MyAppVersion "0.1.9"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.2.0"
+#endif
 #define MyAppPublisher "Frem Team"
 #define MyAppURL "https://github.com/abdurashid-juraev/frem"
 #define MyAppExeName "frem.exe"
