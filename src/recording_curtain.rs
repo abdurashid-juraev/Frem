@@ -2219,36 +2219,45 @@ mod linux_x11 {
         let root_w = u32::from(screen.width_in_pixels());
         let root_h = u32::from(screen.height_in_pixels());
 
-        let (win_x, win_y, win_w, win_h, hole_x, hole_y, hole_w, hole_h) = if own_bar
-            && (root_w != geom.monitor_w || root_h != geom.monitor_h)
-            && root_w > 0
-            && root_h > 0
-        {
-            // Under XWayland with HiDPI scaling, root dimensions may be logical while the
-            // screenshot coordinates were physical: scale conservatively outward.
-            let (hx, hy, hw, hh) = geometry::scale_hole_to_surface_bounds(
-                geom.monitor_w,
-                geom.monitor_h,
-                root_w,
-                root_h,
-                geom.hole_x,
-                geom.hole_y,
-                geom.hole_w,
-                geom.hole_h,
-            );
-            (0, 0, root_w, root_h, hx, hy, hw, hh)
+        // The XWayland root spans every monitor, so place the curtain on the captured one only.
+        let xwayland_monitor = if own_bar {
+            let monitors: Vec<_> = crate::capture::x11_monitors(&conn, root)
+                .iter()
+                .map(|m| (m.x, m.y, m.width, m.height))
+                .collect();
+            geometry::match_x11_monitor(&monitors, geom.monitor_x, geom.monitor_y, geom.monitor_w)
+                .or((root_w > 0 && root_h > 0).then_some((0, 0, root_w, root_h)))
         } else {
-            (
-                geom.monitor_x,
-                geom.monitor_y,
-                geom.monitor_w,
-                geom.monitor_h,
-                geom.hole_x,
-                geom.hole_y,
-                geom.hole_w,
-                geom.hole_h,
-            )
+            None
         };
+
+        let (win_x, win_y, win_w, win_h, hole_x, hole_y, hole_w, hole_h) =
+            if let Some((mon_x, mon_y, mon_w, mon_h)) = xwayland_monitor {
+                // Under XWayland with HiDPI scaling, monitor dimensions may be logical while the
+                // screenshot coordinates were physical: scale conservatively outward.
+                let (hx, hy, hw, hh) = geometry::scale_hole_to_surface_bounds(
+                    geom.monitor_w,
+                    geom.monitor_h,
+                    mon_w,
+                    mon_h,
+                    geom.hole_x,
+                    geom.hole_y,
+                    geom.hole_w,
+                    geom.hole_h,
+                );
+                (mon_x, mon_y, mon_w, mon_h, hx, hy, hw, hh)
+            } else {
+                (
+                    geom.monitor_x,
+                    geom.monitor_y,
+                    geom.monitor_w,
+                    geom.monitor_h,
+                    geom.hole_x,
+                    geom.hole_y,
+                    geom.hole_w,
+                    geom.hole_h,
+                )
+            };
 
         let curtain_rects =
             geometry::compute_cutout_curtain_rects(win_w, win_h, hole_x, hole_y, hole_w, hole_h);

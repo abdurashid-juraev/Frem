@@ -1,11 +1,12 @@
 //! Native Linux Wayland screen capturer using `xdg-desktop-portal` ScreenCast + PipeWire.
 //!
 //! Works across GNOME, KDE Plasma, Sway, Hyprland, and other Wayland compositors without
-//! spawning external processes. Saves the portal `restore_token` in `UserConfig` so
+//! spawning external processes. Saves a portal `restore_token` per monitor in `UserConfig` so
 //! subsequent recordings on GNOME/KDE skip the permission dialog automatically.
 
 use crate::capture::{CaptureError, RawCapturedFrame};
 use crate::config;
+use crate::linux_desktop::block_on_timeout;
 use crate::recorder::{FrameCapturer, RecordingRegion};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use ashpd::desktop::{PersistMode, ResponseError, Session};
@@ -22,6 +23,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 static PIPEWIRE_INIT: Once = Once::new();
+
+/// Limit for the whole ScreenCast handshake, including the user answering the share dialog.
+const SCREENCAST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Latest decoded full-stream RGBA frame pushed by the PipeWire callback thread.
 struct LatestFrame {
@@ -43,7 +47,9 @@ struct SharedFrameSlot {
 struct PortalSessionInfo {
     node_id: u32,
     pw_fd: OwnedFd,
-    position: (i32, i32),
+    /// Monitor origin in compositor coordinates, if the portal reports it.
+    position: Option<(i32, i32)>,
+    restore_token: Option<String>,
     _session: Session<'static, Screencast<'static>>,
 }
 
@@ -67,13 +73,53 @@ fn classify_screencast_ashpd_err(stage: &str, err: ashpd::Error) -> CaptureError
     }
 }
 
+fn monitor_key((x, y): (i32, i32)) -> String {
+    format!("{},{}", x, y)
+}
+
+fn saved_restore_token(monitor: (i32, i32)) -> Option<String> {
+    config::load_user_config()
+        .wayland_restore_tokens
+        .remove(&monitor_key(monitor))
+}
+
+/// Remembers (or, with `None`, forgets) the token that silently re-shares `monitor`.
+fn store_restore_token(monitor: (i32, i32), token: Option<&str>) {
+    let _ = config::update_user_config(|cfg| {
+        let key = monitor_key(monitor);
+        match token {
+            Some(token) => {
+                cfg.wayland_restore_tokens.insert(key, token.to_string());
+            }
+            None => {
+                cfg.wayland_restore_tokens.remove(&key);
+            }
+        }
+    });
+}
+
+/// Returns true if the portal shares a monitor that is certainly not the `wanted` one.
+///
+/// Only decides when both positions are known output origins, because the portal and XWayland
+/// may use different coordinate systems on HiDPI desktops.
+fn is_other_monitor(
+    wanted: (i32, i32),
+    shared: Option<(i32, i32)>,
+    output_origins: &[(i32, i32)],
+) -> bool {
+    shared.is_some_and(|shared| {
+        shared != wanted && output_origins.contains(&wanted) && output_origins.contains(&shared)
+    })
+}
+
 /// Opens a Wayland ScreenCast portal session via `ashpd` and returns the PipeWire node ID and FD.
-/// Automatically retries once without the cached `wayland_restore_token` if the portal rejects a
+/// Automatically retries once without the token saved for `monitor` if the portal rejects a
 /// stale or revoked token.
 fn open_portal_screencast_with_cursor(
     cursor_mode: CursorMode,
+    monitor: (i32, i32),
 ) -> Result<PortalSessionInfo, CaptureError> {
-    let saved_token = config::load_user_config().wayland_restore_token;
+    let saved_token = saved_restore_token(monitor);
     match open_portal_screencast_attempt(cursor_mode, saved_token.as_deref()) {
         Ok(info) => Ok(info),
         Err(err)
@@ -87,9 +133,7 @@ fn open_portal_screencast_with_cursor(
                 "Frem: Wayland ScreenCast with saved restore_token failed ({}); clearing token and retrying.",
                 err
             );
-            let _ = config::update_user_config(|cfg| {
-                cfg.wayland_restore_token = None;
-            });
+            store_restore_token(monitor, None);
             open_portal_screencast_attempt(cursor_mode, None)
         }
         Err(err) => Err(err),
@@ -100,7 +144,7 @@ fn open_portal_screencast_attempt(
     cursor_mode: CursorMode,
     restore_token: Option<&str>,
 ) -> Result<PortalSessionInfo, CaptureError> {
-    futures_executor::block_on(async move {
+    let handshake = async move {
         let proxy = Screencast::new()
             .await
             .map_err(|e| classify_screencast_ashpd_err("ScreenCast connect", e))?;
@@ -131,21 +175,14 @@ fn open_portal_screencast_attempt(
             .response()
             .map_err(|e| classify_screencast_ashpd_err("ScreenCast Start response", e))?;
 
-        if let Some(new_token) = response.restore_token() {
-            let _ = config::update_user_config(|cfg| {
-                if cfg.wayland_restore_token.as_deref() != Some(new_token) {
-                    cfg.wayland_restore_token = Some(new_token.to_string());
-                }
-            });
-        }
-
+        let restore_token = response.restore_token().map(str::to_string);
         let stream = response.streams().first().ok_or_else(|| {
             CaptureError::BackendUnavailable(
                 "Wayland ScreenCast portal returned no video streams.".to_string(),
             )
         })?;
         let node_id = stream.pipe_wire_node_id();
-        let position = stream.position().unwrap_or((0, 0));
+        let position = stream.position();
 
         let pw_fd = proxy
             .open_pipe_wire_remote(&session)
@@ -156,27 +193,77 @@ fn open_portal_screencast_attempt(
             node_id,
             pw_fd,
             position,
+            restore_token,
             _session: session,
         })
+    };
+    block_on_timeout(handshake, SCREENCAST_HANDSHAKE_TIMEOUT).unwrap_or_else(|| {
+        Err(CaptureError::TimedOut(format!(
+            "ScreenCast portal did not respond within {} seconds",
+            SCREENCAST_HANDSHAKE_TIMEOUT.as_secs()
+        )))
     })
 }
 
-fn open_portal_screencast() -> Result<PortalSessionInfo, String> {
-    open_portal_screencast_with_cursor(CursorMode::Embedded).map_err(|e| e.to_string())
+/// Closes a portal session off-thread so a slow portal daemon never delays the caller.
+fn close_session_in_background(session: Session<'static, Screencast<'static>>) {
+    let _ = thread::Builder::new()
+        .name("frem-portal-close".into())
+        .spawn(move || {
+            let _ = futures_executor::block_on(session.close());
+        });
+}
+
+/// Opens a ScreenCast of the monitor at `monitor`, asking the user again if the saved
+/// permission turns out to belong to a different monitor.
+fn open_portal_screencast(monitor: (i32, i32)) -> Result<PortalSessionInfo, String> {
+    let output_origins = crate::wayland_capture::wayland_output_origins();
+    let had_token = saved_restore_token(monitor).is_some();
+    for _ in 0..if had_token { 2 } else { 1 } {
+        let portal = open_portal_screencast_with_cursor(CursorMode::Embedded, monitor)
+            .map_err(|e| e.to_string())?;
+        if !is_other_monitor(monitor, portal.position, &output_origins) {
+            if let Some(token) = &portal.restore_token {
+                store_restore_token(monitor, Some(token));
+            }
+            return Ok(portal);
+        }
+        store_restore_token(monitor, None);
+        close_session_in_background(portal._session);
+    }
+    Err(
+        "A different screen was shared than the one with the selected area.\n\
+         Please try again and choose the screen you want to record."
+            .to_string(),
+    )
 }
 
 /// Captures a single still screenshot frame via `xdg-desktop-portal` ScreenCast + PipeWire.
 ///
-/// Reuses `UserConfig::wayland_restore_token` so GNOME/KDE skip the permission prompt on
+/// Reuses `UserConfig::wayland_restore_tokens` so GNOME/KDE skip the permission prompt on
 /// subsequent captures once authorized. Used as Tier 3 fallback when `wlr-screencopy` and
 /// `org.freedesktop.portal.Screenshot` cannot capture.
 pub fn capture_single_frame_via_screencast() -> Result<RawCapturedFrame, CaptureError> {
+    let monitor =
+        crate::wayland_capture::query_active_wayland_output().map_or((0, 0), |(x, y, _, _)| (x, y));
     let PortalSessionInfo {
         node_id,
         pw_fd,
-        position: (pos_x, pos_y),
+        position,
+        restore_token,
         _session: session,
-    } = open_portal_screencast_with_cursor(CursorMode::Hidden)?;
+    } = open_portal_screencast_with_cursor(CursorMode::Hidden, monitor)?;
+    let (pos_x, pos_y) = position.unwrap_or(monitor);
+    if let Some(token) = &restore_token {
+        // The user may have picked another screen in the dialog: file the token under that one.
+        let origins = crate::wayland_capture::wayland_output_origins();
+        if is_other_monitor(monitor, position, &origins) {
+            store_restore_token(monitor, None);
+            store_restore_token((pos_x, pos_y), Some(token));
+        } else {
+            store_restore_token(monitor, Some(token));
+        }
+    }
     let mut session = Some(session);
 
     let slot = Arc::new(SharedFrameSlot {
@@ -324,9 +411,10 @@ pub struct WaylandPipeWireCapturer {
 }
 
 impl WaylandPipeWireCapturer {
-    pub fn new(region: RecordingRegion) -> Result<Self, String> {
-        let portal = open_portal_screencast()?;
-        let stream_origin = portal.position;
+    /// Records `region`, which lies on the monitor whose top-left corner is `monitor_origin`.
+    pub fn new(region: RecordingRegion, monitor_origin: (i32, i32)) -> Result<Self, String> {
+        let portal = open_portal_screencast(monitor_origin)?;
+        let stream_origin = portal.position.unwrap_or(monitor_origin);
 
         let slot = Arc::new(SharedFrameSlot {
             state: Mutex::new(LatestFrame {
@@ -938,6 +1026,16 @@ fn run_pipewire_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_other_monitor_only_when_certain() {
+        let origins = [(0, 0), (1920, 0)];
+        assert!(is_other_monitor((0, 0), Some((1920, 0)), &origins));
+        assert!(!is_other_monitor((1920, 0), Some((1920, 0)), &origins));
+        // Unknown position, or coordinates from a different (HiDPI) system: cannot tell.
+        assert!(!is_other_monitor((0, 0), None, &origins));
+        assert!(!is_other_monitor((3840, 0), Some((1920, 0)), &origins));
+    }
 
     #[test]
     fn test_compute_stream_crop_offset_multi_monitor() {

@@ -17,6 +17,9 @@ const MAX_REDIRECT_HOPS: usize = 5;
 const ALLOWED_API_HOSTS: &[&str] = &["api.github.com"];
 #[cfg(target_os = "windows")]
 const MAX_INSTALLER_BYTES: u64 = 200 * 1024 * 1024; // 200 MB
+/// Upper bound for one installer download, in case a server trickles data forever.
+#[cfg(target_os = "windows")]
+const MAX_DOWNLOAD_TIME: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 #[cfg(target_os = "windows")]
 const MAX_SIGNATURE_BYTES: u64 = 64 * 1024; // 64 KB
 #[cfg(any(target_os = "windows", test))]
@@ -156,10 +159,8 @@ pub fn open_browser(url: &str) {
     {
         let _ = std::process::Command::new("open").arg(url).spawn();
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
+    #[cfg(target_os = "linux")]
+    crate::linux_desktop::spawn_and_reap(std::process::Command::new("xdg-open").arg(url));
 }
 
 /// Removes leftover staged `frem-update-*.exe` installers older than `max_age`
@@ -352,17 +353,32 @@ fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, Str
     Err("Unsupported or insecure redirect location".to_string())
 }
 
+#[derive(Clone, Copy)]
+enum FetchTimeout {
+    /// Limits the whole request, including reading the body.
+    Total(std::time::Duration),
+    /// Limits only the time without any progress, so large downloads work on slow links.
+    #[cfg(target_os = "windows")]
+    Stalled(std::time::Duration),
+}
+
 fn fetch_with_validated_redirects_opts(
     initial_url: &str,
     allowed_hosts: &[&str],
     max_hops: usize,
-    timeout: std::time::Duration,
+    timeout: FetchTimeout,
     accept: Option<&str>,
 ) -> Result<ureq::Response, String> {
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .timeout(timeout)
-        .build();
+    let builder = ureq::AgentBuilder::new().redirects(0);
+    let agent = match timeout {
+        FetchTimeout::Total(limit) => builder.timeout(limit),
+        #[cfg(target_os = "windows")]
+        FetchTimeout::Stalled(limit) => builder
+            .timeout_connect(limit)
+            .timeout_read(limit)
+            .timeout_write(limit),
+    }
+    .build();
 
     let mut current_url = initial_url.to_string();
     for _ in 0..=max_hops {
@@ -402,7 +418,7 @@ fn fetch_with_validated_redirects(
         initial_url,
         allowed_hosts,
         max_hops,
-        std::time::Duration::from_secs(30),
+        FetchTimeout::Stalled(std::time::Duration::from_secs(30)),
         None,
     )
 }
@@ -487,6 +503,7 @@ fn download_to_file_limited(
     let mut reader = resp.into_reader();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
+    let deadline = std::time::Instant::now() + MAX_DOWNLOAD_TIME;
 
     let write_res: Result<(), String> = (|| {
         loop {
@@ -495,6 +512,9 @@ fn download_to_file_limited(
                 .map_err(|e| format!("Download read error: {}", e))?;
             if n == 0 {
                 break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("Download took too long".to_string());
             }
             total = total.saturating_add(n as u64);
             if total > max_bytes {
@@ -572,7 +592,7 @@ fn check_for_updates_with_mode(interactive: bool, use_event_loop: bool) {
         &api_url,
         ALLOWED_API_HOSTS,
         MAX_REDIRECT_HOPS,
-        std::time::Duration::from_secs(10),
+        FetchTimeout::Total(std::time::Duration::from_secs(10)),
         Some("application/vnd.github.v3+json"),
     );
 

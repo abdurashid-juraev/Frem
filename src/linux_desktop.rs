@@ -44,15 +44,60 @@ pub fn is_wayland_session() -> bool {
     detect_session() == LinuxSession::Wayland
 }
 
+/// Starts a helper program without waiting for it, reaping it in the background so the
+/// long-running daemon does not collect zombie processes.
+#[cfg(target_os = "linux")]
+pub fn spawn_and_reap(command: &mut std::process::Command) {
+    if let Ok(mut child) = command.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("frem-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
+/// Runs `future` on the current thread, giving up after `timeout`.
+///
+/// Desktop portals answer over D-Bus and may never do so (crashed or stuck backend). Without
+/// a limit such a request would hold the "capture in progress" flag until Frem is restarted.
+pub fn block_on_timeout<F: std::future::Future>(
+    future: F,
+    timeout: std::time::Duration,
+) -> Option<F::Output> {
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    let waker = Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return Some(output);
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::park_timeout(left);
+    }
+}
+
 /// Ready-to-copy Wayland shortcut instructions for GNOME, KDE, Sway, and Hyprland.
 pub fn wayland_shortcuts_help_text() -> &'static str {
     "Wayland does not allow apps to register global hotkeys directly.\n\
     Bind your PrintScreen key in your compositor/desktop settings:\n\n\
-    • GNOME (run in terminal):\n\
-      gsettings set org.gnome.settings-daemon.plugins.media-keys custom-keybindings \"['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frem/']\"\n\
-      gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frem/ name 'Frem Area'\n\
-      gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frem/ command 'frem --area'\n\
-      gsettings set org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/frem/ binding 'Print'\n\n\
+    • GNOME:\n\
+      Settings -> Keyboard -> View and Customize Shortcuts -> Custom Shortcuts -> Add (+)\n\
+      Command: `frem --area`, Shortcut: Print\n\
+      (Replace GNOME's own Print shortcut when asked. Your other shortcuts stay unchanged.)\n\n\
     • KDE Plasma:\n\
       System Settings -> Keyboard -> Shortcuts -> Add New -> Command -> `frem --area` (Print) / `frem --full` (Shift+Print)\n\
       (Or use the Frem .desktop actions in the launcher.)\n\n\
@@ -535,10 +580,39 @@ mod tests {
     }
 
     #[test]
+    fn test_block_on_timeout_returns_value_or_gives_up() {
+        use std::task::Poll;
+        use std::time::{Duration, Instant};
+
+        // Becomes ready only after another thread wakes it.
+        let mut started = false;
+        let woken = std::future::poll_fn(move |cx| {
+            if started {
+                return Poll::Ready(7);
+            }
+            started = true;
+            let waker = cx.waker().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                waker.wake();
+            });
+            Poll::Pending
+        });
+        assert_eq!(block_on_timeout(woken, Duration::from_secs(10)), Some(7));
+
+        let start = Instant::now();
+        let never = std::future::pending::<()>();
+        assert_eq!(block_on_timeout(never, Duration::from_millis(50)), None);
+        assert!(start.elapsed() >= Duration::from_millis(50));
+    }
+
+    #[test]
     fn test_wayland_help_text_contains_all_compositors() {
         let text = wayland_shortcuts_help_text();
         assert!(text.contains("GNOME"));
-        assert!(text.contains("gsettings"));
+        assert!(text.contains("Custom Shortcuts"));
+        // Setting the `custom-keybindings` list would drop the user's other shortcuts.
+        assert!(!text.contains("gsettings set"));
         assert!(text.contains("KDE Plasma"));
         assert!(text.contains("Sway"));
         assert!(text.contains("Hyprland"));

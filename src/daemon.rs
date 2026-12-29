@@ -3,7 +3,7 @@ use interprocess::local_socket::{
     GenericFilePath, ListenerOptions, Name, Stream as LocalSocketStream, ToFsName,
 };
 use parking_lot::Mutex;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -31,6 +31,9 @@ pub enum IpcCommand {
 
 const MAX_IPC_LINE_BYTES: usize = 64;
 const IPC_TIMEOUT: Duration = Duration::from_millis(500);
+/// Longer than `IPC_TIMEOUT` so a client can outwait one stuck peer ahead of it in the queue.
+const IPC_REPLY_TIMEOUT: Duration = Duration::from_millis(1500);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(200);
 const TRIGGER_DEBOUNCE: Duration = Duration::from_millis(300);
 #[cfg(target_os = "windows")]
 const TRAY_HIDE_DELAY: Duration = Duration::from_millis(140);
@@ -471,19 +474,84 @@ fn apply_unix_socket_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn apply_unix_socket_permissions(_path: &Path) {}
 
-fn read_ipc_line_bounded(stream: &mut LocalSocketStream) -> Result<String, &'static str> {
-    let _ = stream.set_recv_timeout(Some(IPC_TIMEOUT));
-    let _ = stream.set_send_timeout(Some(IPC_TIMEOUT));
-    let mut reader = BufReader::new(stream.take((MAX_IPC_LINE_BYTES + 2) as u64));
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) => Err("empty command"),
-        Ok(_) => {
-            if !line.ends_with('\n') && line.len() > MAX_IPC_LINE_BYTES {
-                return Err("command exceeds 64 bytes");
-            }
-            Ok(line)
+/// Waits until a read on `stream` would not block, or `deadline` passes.
+///
+/// Windows named pipes have no receive timeout, so a peer that connects and stays silent
+/// would otherwise block the only IPC thread forever.
+#[cfg(target_os = "windows")]
+fn wait_readable(stream: &LocalSocketStream, deadline: Instant) -> std::io::Result<()> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let LocalSocketStream::NamedPipe(pipe) = stream;
+    let handle = pipe.as_handle().as_raw_handle();
+    loop {
+        let mut available = 0u32;
+        // SAFETY: `handle` is a live pipe handle borrowed from `stream`; the buffer pointers
+        // are optional and `available` outlives the call.
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        // On failure (peer disconnected) let the actual read report EOF or the error.
+        if ok == 0 || available > 0 {
+            return Ok(());
         }
+        if Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_readable(stream: &LocalSocketStream, deadline: Instant) -> std::io::Result<()> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    stream.set_recv_timeout(Some(left))
+}
+
+/// Reads one line of at most `max_bytes`, spending no more than `timeout` in total.
+fn read_line_with_deadline(
+    stream: &mut LocalSocketStream,
+    max_bytes: usize,
+    timeout: Duration,
+) -> std::io::Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut line = Vec::with_capacity(max_bytes);
+    let mut buf = [0u8; 128];
+    while line.len() < max_bytes && !line.contains(&b'\n') {
+        wait_readable(stream, deadline)?;
+        let want = buf.len().min(max_bytes - line.len());
+        match stream.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => line.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(end) = line.iter().position(|&b| b == b'\n') {
+        line.truncate(end + 1);
+    }
+    String::from_utf8(line).map_err(|_| std::io::ErrorKind::InvalidData.into())
+}
+
+fn read_ipc_line_bounded(stream: &mut LocalSocketStream) -> Result<String, &'static str> {
+    let _ = stream.set_send_timeout(Some(IPC_TIMEOUT));
+    match read_line_with_deadline(stream, MAX_IPC_LINE_BYTES + 2, IPC_TIMEOUT) {
+        Ok(line) if line.is_empty() => Err("empty command"),
+        Ok(line) if !line.ends_with('\n') && line.len() > MAX_IPC_LINE_BYTES => {
+            Err("command exceeds 64 bytes")
+        }
+        Ok(line) => Ok(line),
         Err(_) => Err("read error or timeout"),
     }
 }
@@ -513,16 +581,13 @@ pub fn send_ipc_command_at(endpoint: &IpcEndpoint, cmd: IpcCommand) -> std::io::
     }
     let name = endpoint.to_socket_name()?;
     let mut stream = LocalSocketStream::connect(name)?;
-    let _ = stream.set_recv_timeout(Some(IPC_TIMEOUT));
     let _ = stream.set_send_timeout(Some(IPC_TIMEOUT));
 
     let msg = format!("{}\n", cmd.as_wire_str());
     stream.write_all(msg.as_bytes())?;
     stream.flush()?;
 
-    let mut reader = BufReader::new(stream.take(128));
-    let mut resp = String::new();
-    let _ = reader.read_line(&mut resp);
+    let resp = read_line_with_deadline(&mut stream, 128, IPC_REPLY_TIMEOUT).unwrap_or_default();
     Ok(resp.trim().to_string())
 }
 
@@ -589,7 +654,12 @@ where
                             handle_ipc_client(stream, &on_cmd);
                         }));
                     }
-                    Err(_) => break,
+                    // Accept errors are per-connection or temporary (peer vanished, out of
+                    // handles). Back off briefly, but never stop serving commands.
+                    Err(e) => {
+                        eprintln!("Frem: IPC accept error: {}", e);
+                        std::thread::sleep(ACCEPT_ERROR_BACKOFF);
+                    }
                 }
             }
         })?;
@@ -1628,6 +1698,7 @@ pub use non_windows_impl::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use std::sync::mpsc;
 
     fn unique_test_endpoint(tag: &str) -> IpcEndpoint {
@@ -1696,6 +1767,25 @@ mod tests {
         );
         assert!(deferred.accept(IpcCommand::CaptureFull));
         assert!(deferred.release().is_empty());
+    }
+
+    #[test]
+    fn test_silent_client_does_not_block_other_commands() {
+        let endpoint = unique_test_endpoint("silent");
+        let _listener = bind_ipc_listener_at(&endpoint, |_| {}).expect("bind");
+        let silent = LocalSocketStream::connect(endpoint.to_socket_name().expect("name"))
+            .expect("silent client connects");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ep = endpoint.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(send_ipc_command_at(&ep, IpcCommand::Ping).ok());
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(8)),
+            Ok(Some("OK PONG".to_string()))
+        );
+        drop(silent);
     }
 
     #[test]
