@@ -21,6 +21,7 @@ jobs:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         # ubuntu-22.04 is what the Linux release is built on (see build-release).
         os: [ubuntu-22.04, ubuntu-24.04, windows-latest]
@@ -56,6 +57,9 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
+        with:
+          # Files built on a newer Ubuntu do not run on an older one.
+          key: ${{ matrix.os }}
 
       - name: Check Formatting
         run: cargo fmt --check
@@ -141,6 +145,9 @@ jobs:
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
+        with:
+          # Files built on a newer Ubuntu do not run on an older one.
+          key: ${{ matrix.os }}
 
       - name: Build Release Binary
         run: cargo build --release --target ${{ matrix.target }}
