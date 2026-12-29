@@ -183,9 +183,11 @@ impl OutputGeometry {
 
     /// Physical size as the user sees it: swapped for monitors in portrait orientation.
     fn upright_size(&self) -> (i32, i32) {
-        use wl_output::Transform::{Flipped270, Flipped90, _270, _90};
+        use wl_output::Transform;
         match self.transform {
-            _90 | _270 | Flipped90 | Flipped270 => (self.height, self.width),
+            Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270 => {
+                (self.height, self.width)
+            }
             _ => (self.width, self.height),
         }
     }
@@ -512,18 +514,15 @@ fn convert_shm_to_rgba(
 /// content, so they are reverted by a clockwise rotation followed by the mirroring.
 fn to_upright(img: RgbaImage, transform: wl_output::Transform) -> RgbaImage {
     use image::imageops::{flip_horizontal, rotate180, rotate270, rotate90};
-    use wl_output::Transform::{
-        Flipped, Flipped180, Flipped270, Flipped90, Normal, _180, _270, _90,
-    };
+    use wl_output::Transform;
     match transform {
-        Normal => img,
-        _90 => rotate90(&img),
-        _180 => rotate180(&img),
-        _270 => rotate270(&img),
-        Flipped => flip_horizontal(&img),
-        Flipped90 => flip_horizontal(&rotate90(&img)),
-        Flipped180 => flip_horizontal(&rotate180(&img)),
-        Flipped270 => flip_horizontal(&rotate270(&img)),
+        Transform::_90 => rotate90(&img),
+        Transform::_180 => rotate180(&img),
+        Transform::_270 => rotate270(&img),
+        Transform::Flipped => flip_horizontal(&img),
+        Transform::Flipped90 => flip_horizontal(&rotate90(&img)),
+        Transform::Flipped180 => flip_horizontal(&rotate180(&img)),
+        Transform::Flipped270 => flip_horizontal(&rotate270(&img)),
         _ => img,
     }
 }
