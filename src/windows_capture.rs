@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY,
+    DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
@@ -128,6 +129,13 @@ impl FrameCapturer for HybridWinRegionCapturer {
 // Primary Backend: DXGI Desktop Duplication (GPU crop + zero-flicker)
 // ============================================================================
 
+/// Desktop Duplication hands out the panel's native, unrotated surface, while all our regions
+/// are in rotated desktop coordinates. Rotated outputs are therefore captured through GDI,
+/// which already works in desktop coordinates.
+fn is_rotated_output(rotation: DXGI_MODE_ROTATION) -> bool {
+    rotation != DXGI_MODE_ROTATION_UNSPECIFIED && rotation != DXGI_MODE_ROTATION_IDENTITY
+}
+
 struct DxgiRegionCapturer {
     region: RecordingRegion,
     crop_x: u32,
@@ -170,6 +178,9 @@ impl DxgiRegionCapturer {
                     && req_right <= r.right
                     && req_bottom <= r.bottom
                 {
+                    if is_rotated_output(desc.Rotation) {
+                        return Err("monitor is rotated".to_string());
+                    }
                     if let Ok(output1) = output.cast::<IDXGIOutput1>() {
                         let crop_x = (req_left - r.left) as u32;
                         let crop_y = (req_top - r.top) as u32;
@@ -942,6 +953,11 @@ fn capture_dxgi_still(mon: MonitorRect) -> Result<RawCapturedFrame, CaptureError
                 && req_right <= r.right
                 && req_bottom <= r.bottom
             {
+                if is_rotated_output(desc.Rotation) {
+                    return Err(CaptureError::BackendUnavailable(
+                        "DXGI capture does not support rotated monitors.".to_string(),
+                    ));
+                }
                 if let Ok(output1) = output.cast::<IDXGIOutput1>() {
                     let crop_x = (req_left - r.left) as u32;
                     let crop_y = (req_top - r.top) as u32;
@@ -1213,6 +1229,20 @@ pub fn capture_windows_still_screen() -> Result<RawCapturedFrame, CaptureError> 
                     (_, None) => Err(dxgi_err),
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_unrotated_outputs_use_desktop_duplication() {
+        assert!(!is_rotated_output(DXGI_MODE_ROTATION_UNSPECIFIED));
+        assert!(!is_rotated_output(DXGI_MODE_ROTATION_IDENTITY));
+        for raw in 2..=4 {
+            assert!(is_rotated_output(DXGI_MODE_ROTATION(raw)));
         }
     }
 }

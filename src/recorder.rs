@@ -341,6 +341,14 @@ pub fn active_monitor_region() -> Result<RecordingRegion, String> {
             }
             .aligned();
         }
+    } else if let Some(m) = crate::capture::active_x11_monitor() {
+        return RecordingRegion {
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+        }
+        .aligned();
     }
 
     let monitors = xcap::Monitor::all().map_err(|e| format!("Failed to list monitors: {}", e))?;
@@ -1269,10 +1277,10 @@ fn run_encode_loop(
         if let Err(e) = muxer.write_sample_nals(&nal_refs, nominal_ticks, is_keyframe) {
             let msg = format!("Failed to write MP4 video frame: {}", e);
             shared.record_error(msg.clone());
+            // Stop here, but still finalize the frames written so far below.
+            fatal_encode_error = Some(msg);
             shared.signal_stop(false);
-            drop(muxer);
-            let _ = fs::remove_file(&temp_path);
-            return Err(msg);
+            break;
         }
 
         frame_index += 1;
@@ -1298,12 +1306,21 @@ fn run_encode_loop(
     }
 
     // Finalize all captured frames into a valid MP4 even if a mid-recording error occurred.
-    muxer.finish().map_err(|e| {
-        let _ = fs::remove_file(&temp_path);
-        format!("Failed to finalize MP4 file: {}", e)
+    // On a full disk this drops a short tail to make room for the index. If even that fails,
+    // keep the raw file: never delete footage the user did not ask to discard.
+    let samples_written = muxer.sample_count();
+    let finished = muxer.finish_or_salvage().map_err(|e| {
+        format!(
+            "Failed to finalize MP4 file: {}\n\nUnfinished recording kept at:\n{}",
+            e,
+            temp_path.display()
+        )
     })?;
 
-    let final_duration = if frame_index > 0 && active_elapsed.is_zero() {
+    let final_duration = if finished.samples < samples_written {
+        frame_index = finished.samples as u64;
+        Duration::from_millis(finished.duration_ticks * 1000 / u64::from(VIDEO_TIMESCALE))
+    } else if active_elapsed.is_zero() {
         frame_interval
     } else {
         active_elapsed
