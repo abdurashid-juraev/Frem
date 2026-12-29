@@ -1,0 +1,44 @@
+name: Windows Test Build
+
+# Builds the installer as a workflow artifact only. Nothing is published.
+on:
+  push:
+    branches: [ "test/windows-build" ]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.92.0"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          & powershell -ExecutionPolicy Bypass -File .\scripts\make_icon.ps1
+          if (-not ((Get-Content Cargo.toml -Raw) -match '(?m)^version\s*=\s*"([^"]+)"')) { throw "No version" }
+          $version = $Matches[1]
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "iscc" }
+          & $iscc "/DMyAppVersion=$version" scripts\installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          Get-ChildItem dist\*.exe | Get-FileHash -Algorithm SHA256 | Format-List
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frem-windows-test-installer
+          path: dist/*.exe
+          if-no-files-found: error
+          retention-days: 7
