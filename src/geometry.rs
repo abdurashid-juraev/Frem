@@ -143,6 +143,33 @@ pub fn scale_hole_to_surface_bounds(
     (x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)
 }
 
+/// Finds the X11 monitor `(x, y, w, h)` that shows the captured monitor at
+/// `(captured_x, captured_y)` with physical width `captured_w`.
+///
+/// XWayland may expose monitors in logical or physical pixels, so the origin is compared both
+/// directly and scaled by the ratio of the two widths; the closest monitor wins.
+pub fn match_x11_monitor(
+    monitors: &[(i32, i32, u32, u32)],
+    captured_x: i32,
+    captured_y: i32,
+    captured_w: u32,
+) -> Option<(i32, i32, u32, u32)> {
+    let distance = |&(mx, my, mw, _): &(i32, i32, u32, u32)| -> f64 {
+        let ratio = f64::from(mw) / f64::from(captured_w.max(1));
+        [1.0, ratio]
+            .iter()
+            .map(|s| {
+                (f64::from(mx) - f64::from(captured_x) * s).abs()
+                    + (f64::from(my) - f64::from(captured_y) * s).abs()
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    monitors
+        .iter()
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        .copied()
+}
+
 /// Computes the optimal screen position `(bar_x, bar_y)` for a floating recording control bar
 /// of size `(bar_w, bar_h)` relative to a monitor `(screen_x, screen_y, screen_w, screen_h)`
 /// and a recording hole `(hole_x, hole_y, hole_w, hole_h)` (in global coordinates).
@@ -439,6 +466,18 @@ mod tests {
 
         // Full-screen hole -> no outer border strips
         assert!(compute_outer_border_rects(1920, 1080, 0, 0, 1920, 1080, 2).is_empty());
+    }
+
+    #[test]
+    fn test_match_x11_monitor_on_multi_monitor_desktops() {
+        let (left, right) = ((0, 0, 1920, 1080), (1920, 0, 1920, 1080));
+        let monitors = [left, right];
+        assert_eq!(match_x11_monitor(&monitors, 0, 0, 1920), Some(left));
+        assert_eq!(match_x11_monitor(&monitors, 1920, 0, 1920), Some(right));
+        // 2x HiDPI: captured in physical pixels, XWayland root in logical pixels.
+        assert_eq!(match_x11_monitor(&monitors, 3840, 0, 3840), Some(right));
+        assert_eq!(match_x11_monitor(&monitors, 1920, 0, 3840), Some(right));
+        assert_eq!(match_x11_monitor(&[], 0, 0, 1920), None);
     }
 
     #[test]

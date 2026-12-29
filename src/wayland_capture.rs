@@ -8,11 +8,12 @@
 //!           (e.g. first-time permission not yet granted or hotkey-grab cancel race on GNOME).
 //!           Distinguishes intentional user cancel (`CaptureError::Canceled`) from portal rejection.
 //! Tier 3: `ashpd` `ScreenCast` + PipeWire single-frame capture via [`crate::wayland_recorder`],
-//!         reusing `UserConfig::wayland_restore_token` for zero-prompt captures once authorized.
+//!         reusing `UserConfig::wayland_restore_tokens` for zero-prompt captures once authorized.
 
 use crate::capture::{
     crop_image_clamped, get_cursor_pos, is_all_black_frame, CaptureError, RawCapturedFrame,
 };
+use crate::linux_desktop::block_on_timeout;
 use crate::wayland_recorder;
 use ashpd::desktop::screenshot::Screenshot;
 use ashpd::desktop::ResponseError;
@@ -34,6 +35,11 @@ static WLR_SHM_SEQ: AtomicU64 = AtomicU64::new(1);
 /// an intentional human click on a permission dialog rather than an instant portal refusal
 /// or hotkey-grab cancel race on GNOME.
 const INSTANT_CANCEL_RACE_THRESHOLD: Duration = Duration::from_millis(250);
+
+/// How long the portal may take, including the user answering a permission dialog.
+const SILENT_SHOT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Same for the interactive portal, where the user also picks what to capture.
+const INTERACTIVE_SHOT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Captures a single still screenshot on Linux Wayland using the 3-tier native pipeline.
 pub fn capture_wayland_screen() -> Result<RawCapturedFrame, CaptureError> {
@@ -79,6 +85,10 @@ pub fn capture_wayland_screen() -> Result<RawCapturedFrame, CaptureError> {
         Err(CaptureError::Canceled) => {
             // Intentional user cancel: stop immediately without popping up ScreenCast.
             return Err(CaptureError::Canceled);
+        }
+        Err(err @ CaptureError::TimedOut(_)) => {
+            // ScreenCast is served by the same stuck portal: do not wait a second time.
+            return Err(err);
         }
         Err(CaptureError::PermissionDenied(msg)) => {
             diagnostics.push(format!("portal Screenshot: {}", msg));
@@ -142,11 +152,45 @@ pub fn capture_wayland_screen() -> Result<RawCapturedFrame, CaptureError> {
 
 struct WlOutputInfo {
     output: wl_output::WlOutput,
+    geometry: OutputGeometry,
+}
+
+/// Properties of a `wl_output`. `width` and `height` are the panel's native mode, before
+/// `transform` is applied.
+#[derive(Debug, Clone)]
+struct OutputGeometry {
+    name: Option<String>,
     x: i32,
     y: i32,
     width: i32,
     height: i32,
     scale: i32,
+    transform: wl_output::Transform,
+}
+
+impl OutputGeometry {
+    fn unknown() -> Self {
+        Self {
+            name: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            scale: 1,
+            transform: wl_output::Transform::Normal,
+        }
+    }
+
+    /// Physical size as the user sees it: swapped for monitors in portrait orientation.
+    fn upright_size(&self) -> (i32, i32) {
+        use wl_output::Transform;
+        match self.transform {
+            Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270 => {
+                (self.height, self.width)
+            }
+            _ => (self.width, self.height),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -207,11 +251,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ScreencopyState {
                         registry.bind::<wl_output::WlOutput, _, _>(name, bound_ver, qh, idx);
                     state.outputs.push(WlOutputInfo {
                         output,
-                        x: 0,
-                        y: 0,
-                        width: 0,
-                        height: 0,
-                        scale: 1,
+                        geometry: OutputGeometry::unknown(),
                     });
                 }
                 _ => {}
@@ -265,13 +305,21 @@ impl Dispatch<wl_output::WlOutput, usize> for ScreencopyState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        let Some(info) = state.outputs.get_mut(*idx) else {
+        let Some(info) = state.outputs.get_mut(*idx).map(|o| &mut o.geometry) else {
             return;
         };
         match event {
-            wl_output::Event::Geometry { x, y, .. } => {
+            wl_output::Event::Geometry {
+                x, y, transform, ..
+            } => {
                 info.x = x;
                 info.y = y;
+                if let WEnum::Value(transform) = transform {
+                    info.transform = transform;
+                }
+            }
+            wl_output::Event::Name { name } => {
+                info.name = Some(name);
             }
             wl_output::Event::Mode {
                 flags,
@@ -460,23 +508,93 @@ fn convert_shm_to_rgba(
     RgbaImage::from_raw(width, height, out)
 }
 
-fn select_wl_output_index(outputs: &[WlOutputInfo], cursor: Option<(i32, i32)>) -> Option<usize> {
+/// Undoes the output transform, since wlr-screencopy returns the panel's native framebuffer.
+///
+/// `wl_output` transforms describe a counter-clockwise rotation of the (optionally mirrored)
+/// content, so they are reverted by a clockwise rotation followed by the mirroring.
+fn to_upright(img: RgbaImage, transform: wl_output::Transform) -> RgbaImage {
+    use image::imageops::{flip_horizontal, rotate180, rotate270, rotate90};
+    use wl_output::Transform;
+    match transform {
+        Transform::_90 => rotate90(&img),
+        Transform::_180 => rotate180(&img),
+        Transform::_270 => rotate270(&img),
+        Transform::Flipped => flip_horizontal(&img),
+        Transform::Flipped90 => flip_horizontal(&rotate90(&img)),
+        Transform::Flipped180 => flip_horizontal(&rotate180(&img)),
+        Transform::Flipped270 => flip_horizontal(&rotate270(&img)),
+        _ => img,
+    }
+}
+
+/// Extracts the focused output name from `swaymsg -t get_outputs` / `hyprctl -j monitors`.
+/// Both print a JSON array of objects with `name` and `focused`.
+fn parse_focused_output(json: &[u8]) -> Option<String> {
+    let outputs: serde_json::Value = serde_json::from_slice(json).ok()?;
+    outputs
+        .as_array()?
+        .iter()
+        .find(|o| o.get("focused").and_then(|f| f.as_bool()) == Some(true))?
+        .get("name")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Asks Sway or Hyprland which output is focused. Wayland hides the cursor position, and the
+/// one reported by XWayland is outdated while the cursor is over a native Wayland window.
+fn focused_output_name() -> Option<String> {
+    let mut command = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let mut c = std::process::Command::new("hyprctl");
+        c.args(["-j", "monitors"]);
+        c
+    } else if std::env::var_os("SWAYSOCK").is_some() {
+        let mut c = std::process::Command::new("swaymsg");
+        c.args(["-r", "-t", "get_outputs"]);
+        c
+    } else {
+        return None;
+    };
+    let result = command.stdin(std::process::Stdio::null()).output().ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    parse_focused_output(&result.stdout)
+}
+
+/// Picks the focused output, then the one under the cursor, then the first usable one.
+fn select_wl_output_index(
+    outputs: &[&OutputGeometry],
+    focused: Option<&str>,
+    cursor: Option<(i32, i32)>,
+) -> Option<usize> {
     if outputs.is_empty() {
         return None;
     }
+    if let Some(idx) = focused.and_then(|name| {
+        outputs
+            .iter()
+            .position(|o| o.width > 0 && o.height > 0 && o.name.as_deref() == Some(name))
+    }) {
+        return Some(idx);
+    }
     if let Some((cx, cy)) = cursor {
-        for (idx, o) in outputs.iter().enumerate() {
-            if o.width > 0 && o.height > 0 {
-                let logical_w = o.width / o.scale.max(1);
-                let logical_h = o.height / o.scale.max(1);
-                let in_physical =
-                    cx >= o.x && cy >= o.y && cx < o.x + o.width && cy < o.y + o.height;
-                let in_logical =
-                    cx >= o.x && cy >= o.y && cx < o.x + logical_w && cy < o.y + logical_h;
-                if in_physical || in_logical {
-                    return Some(idx);
-                }
-            }
+        let covers = |o: &OutputGeometry, scale: i32| {
+            let (w, h) = o.upright_size();
+            cx >= o.x && cy >= o.y && cx < o.x + w / scale && cy < o.y + h / scale
+        };
+        // The cursor is normally in logical pixels.
+        if let Some(idx) = outputs.iter().position(|o| covers(o, o.scale.max(1))) {
+            return Some(idx);
+        }
+        // Fractional scales are rounded up in `wl_output`, so also try the physical size.
+        // It can overlap the neighbours: prefer the output that starts closest to the cursor.
+        if let Some((idx, _)) = outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| covers(o, 1))
+            .min_by_key(|(_, o)| (cx - o.x) + (cy - o.y))
+        {
+            return Some(idx);
         }
     }
     outputs
@@ -485,10 +603,39 @@ fn select_wl_output_index(outputs: &[WlOutputInfo], cursor: Option<(i32, i32)>) 
         .or(Some(0))
 }
 
+fn select_active_output(outputs: &[WlOutputInfo]) -> Option<usize> {
+    let geometries: Vec<&OutputGeometry> = outputs.iter().map(|o| &o.geometry).collect();
+    let focused = if outputs.len() > 1 {
+        focused_output_name()
+    } else {
+        None
+    };
+    select_wl_output_index(&geometries, focused.as_deref(), get_cursor_pos())
+}
+
 /// Queries the active Wayland `wl_output` physical pixel bounds `(x, y, width, height)` directly
 /// via the core Wayland protocol (works on GNOME, KDE, Sway, Hyprland, and pure Wayland sessions
 /// without XWayland, returning true physical mode dimensions on fractional/HiDPI setups).
 pub fn query_active_wayland_output() -> Option<(i32, i32, u32, u32)> {
+    let outputs = query_wayland_outputs()?;
+    let info = &outputs.get(select_active_output(&outputs)?)?.geometry;
+    let (width, height) = info.upright_size();
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some((info.x, info.y, width as u32, height as u32))
+}
+
+/// Lists the top-left corner of every Wayland output in compositor coordinates.
+pub(crate) fn wayland_output_origins() -> Vec<(i32, i32)> {
+    query_wayland_outputs()
+        .unwrap_or_default()
+        .iter()
+        .map(|o| (o.geometry.x, o.geometry.y))
+        .collect()
+}
+
+fn query_wayland_outputs() -> Option<Vec<WlOutputInfo>> {
     let conn = Connection::connect_to_env().ok()?;
     let mut event_queue = conn.new_event_queue::<ScreencopyState>();
     let qh = event_queue.handle();
@@ -514,13 +661,7 @@ pub fn query_active_wayland_output() -> Option<(i32, i32, u32, u32)> {
     if let Some(m) = state.manager.take() {
         m.destroy();
     }
-
-    let idx = select_wl_output_index(&state.outputs, get_cursor_pos())?;
-    let info = state.outputs.get(idx)?;
-    if info.width <= 0 || info.height <= 0 {
-        return None;
-    }
-    Some((info.x, info.y, info.width as u32, info.height as u32))
+    Some(state.outputs)
 }
 
 fn try_wlr_screencopy() -> Result<RawCapturedFrame, CaptureError> {
@@ -571,7 +712,7 @@ fn try_wlr_screencopy() -> Result<RawCapturedFrame, CaptureError> {
         }
     };
 
-    let output_idx = match select_wl_output_index(&state.outputs, get_cursor_pos()) {
+    let output_idx = match select_active_output(&state.outputs) {
         Some(idx) => idx,
         None => {
             manager.destroy();
@@ -580,8 +721,9 @@ fn try_wlr_screencopy() -> Result<RawCapturedFrame, CaptureError> {
             ));
         }
     };
-    let output_x = state.outputs[output_idx].x;
-    let output_y = state.outputs[output_idx].y;
+    let output_x = state.outputs[output_idx].geometry.x;
+    let output_y = state.outputs[output_idx].geometry.y;
+    let output_transform = state.outputs[output_idx].geometry.transform;
     let output = state.outputs[output_idx].output.clone();
 
     // overlay_cursor = 0 so still screenshots do not bake in a frozen cursor.
@@ -690,13 +832,15 @@ fn try_wlr_screencopy() -> Result<RawCapturedFrame, CaptureError> {
     .ok_or_else(|| {
         CaptureError::Transient("Failed converting wlr-screencopy pixels to RGBA".to_string())
     })?;
+    let raw_image = to_upright(raw_image, output_transform);
+    let (width, height) = raw_image.dimensions();
 
     Ok(RawCapturedFrame {
         raw_image,
         x: output_x,
         y: output_y,
-        width: spec.width,
-        height: spec.height,
+        width,
+        height,
     })
 }
 
@@ -708,6 +852,7 @@ enum PortalShotError {
     UserCanceled,
     PermissionOrRejected(String),
     Unavailable(String),
+    TimedOut(String),
     Transient(String),
 }
 
@@ -745,15 +890,27 @@ fn classify_portal_screenshot_error(err: ashpd::Error) -> PortalShotError {
 }
 
 fn run_ashpd_screenshot(interactive: bool) -> Result<RawCapturedFrame, PortalShotError> {
-    let shot = futures_executor::block_on(async move {
+    let timeout = if interactive {
+        INTERACTIVE_SHOT_TIMEOUT
+    } else {
+        SILENT_SHOT_TIMEOUT
+    };
+    let request = async move {
         Screenshot::request()
             .interactive(interactive)
             .modal(false)
             .send()
             .await?
             .response()
-    })
-    .map_err(classify_portal_screenshot_error)?;
+    };
+    let shot = block_on_timeout(request, timeout)
+        .ok_or_else(|| {
+            PortalShotError::TimedOut(format!(
+                "Screenshot portal did not respond within {} seconds",
+                timeout.as_secs()
+            ))
+        })?
+        .map_err(classify_portal_screenshot_error)?;
 
     let path = shot.uri().to_file_path().map_err(|_| {
         PortalShotError::Transient(format!(
@@ -788,7 +945,9 @@ fn maybe_crop_portal_monitor(full_img: RgbaImage) -> RawCapturedFrame {
             let cursor_pos = get_cursor_pos();
             // xcap geometry is divided by the scale factor while the cursor is physical, so
             // match the monitor by RandR output id first.
-            let chosen = crate::capture::active_x11_monitor()
+            let active = crate::capture::active_x11_monitor();
+            let chosen = active
+                .as_ref()
                 .and_then(|p| {
                     monitors
                         .iter()
@@ -821,10 +980,14 @@ fn maybe_crop_portal_monitor(full_img: RgbaImage) -> RawCapturedFrame {
                     if let Some(cropped) = crop_image_clamped(&full_img, rel_x, rel_y, mon_w, mon_h)
                     {
                         let (cw, ch) = cropped.dimensions();
+                        // Report root coordinates, which the recording curtain also uses.
+                        let (x, y) = active
+                            .filter(|p| p.output_ids.contains(&m.id()))
+                            .map_or_else(|| (m.x(), m.y()), |p| (p.x, p.y));
                         return RawCapturedFrame {
                             raw_image: cropped,
-                            x: m.x(),
-                            y: m.y(),
+                            x,
+                            y,
                             width: cw,
                             height: ch,
                         };
@@ -863,6 +1026,7 @@ fn try_ashpd_screenshot() -> Result<RawCapturedFrame, CaptureError> {
         Err(PortalShotError::Unavailable(msg)) => {
             return Err(CaptureError::BackendUnavailable(msg));
         }
+        Err(PortalShotError::TimedOut(msg)) => return Err(CaptureError::TimedOut(msg)),
         Err(PortalShotError::PermissionOrRejected(msg)) => {
             eprintln!(
                 "Frem: non-interactive Screenshot portal rejected ({}); falling back to interactive prompt.",
@@ -883,6 +1047,7 @@ fn try_ashpd_screenshot() -> Result<RawCapturedFrame, CaptureError> {
         Err(PortalShotError::UserCanceled) => Err(CaptureError::Canceled),
         Err(PortalShotError::PermissionOrRejected(msg)) => Err(CaptureError::PermissionDenied(msg)),
         Err(PortalShotError::Unavailable(msg)) => Err(CaptureError::BackendUnavailable(msg)),
+        Err(PortalShotError::TimedOut(msg)) => Err(CaptureError::TimedOut(msg)),
         Err(PortalShotError::Transient(msg)) => Err(CaptureError::Transient(msg)),
     }
 }
@@ -920,6 +1085,100 @@ mod tests {
         let raw = vec![12, 34, 56, 0];
         let img = convert_shm_to_rgba(&raw, 1, 1, 4, wl_shm::Format::Xbgr8888, false).expect("img");
         assert_eq!(*img.get_pixel(0, 0), Rgba([12, 34, 56, 255]));
+    }
+
+    fn output(name: &str, x: i32, width: i32, height: i32, scale: i32) -> OutputGeometry {
+        OutputGeometry {
+            name: Some(name.to_string()),
+            x,
+            width,
+            height,
+            scale,
+            ..OutputGeometry::unknown()
+        }
+    }
+
+    #[test]
+    fn test_select_output_prefers_focus_then_cursor() {
+        // A 2x 4K monitor (logical 1920x1080) next to a plain 1080p one.
+        let (hidpi, plain) = (
+            output("DP-1", 0, 3840, 2160, 2),
+            output("DP-2", 1920, 1920, 1080, 1),
+        );
+        let outputs = [&hidpi, &plain];
+        assert_eq!(
+            select_wl_output_index(&outputs, None, Some((100, 100))),
+            Some(0)
+        );
+        // Inside DP-2, although the physical size of DP-1 reaches this far too.
+        assert_eq!(
+            select_wl_output_index(&outputs, None, Some((2500, 100))),
+            Some(1)
+        );
+        // The compositor's focus wins over a possibly outdated XWayland cursor.
+        assert_eq!(
+            select_wl_output_index(&outputs, Some("DP-2"), Some((100, 100))),
+            Some(1)
+        );
+        assert_eq!(
+            select_wl_output_index(&outputs, Some("gone"), None),
+            Some(0)
+        );
+        assert_eq!(select_wl_output_index(&[], None, None), None);
+
+        // 1.5x fractional scale is announced as 2, so the logical size is underestimated.
+        let fractional = output("DP-1", 0, 2880, 1620, 2);
+        let outputs = [&fractional, &plain];
+        assert_eq!(
+            select_wl_output_index(&outputs, None, Some((1800, 900))),
+            Some(0)
+        );
+        assert_eq!(
+            select_wl_output_index(&outputs, None, Some((2000, 1000))),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn test_portrait_output_is_measured_upright() {
+        let mut portrait = output("DP-1", 0, 1920, 1080, 1);
+        portrait.transform = wl_output::Transform::_90;
+        assert_eq!(portrait.upright_size(), (1080, 1920));
+        assert_eq!(
+            select_wl_output_index(&[&portrait], None, Some((500, 1800))),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn test_to_upright_reverts_every_transform() {
+        use image::imageops::{flip_horizontal, rotate180, rotate270, rotate90};
+        use wl_output::Transform;
+
+        let upright = RgbaImage::from_fn(3, 2, |x, y| Rgba([x as u8, y as u8, 7, 255]));
+        let mirrored = flip_horizontal(&upright);
+        // Counter-clockwise by 90 degrees is clockwise by 270 and vice versa.
+        let framebuffers = [
+            (Transform::Normal, upright.clone()),
+            (Transform::_90, rotate270(&upright)),
+            (Transform::_180, rotate180(&upright)),
+            (Transform::_270, rotate90(&upright)),
+            (Transform::Flipped, mirrored.clone()),
+            (Transform::Flipped90, rotate270(&mirrored)),
+            (Transform::Flipped180, rotate180(&mirrored)),
+            (Transform::Flipped270, rotate90(&mirrored)),
+        ];
+        for (transform, framebuffer) in framebuffers {
+            assert_eq!(to_upright(framebuffer, transform), upright, "{transform:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_focused_output() {
+        let json = br#"[{"name":"DP-1","focused":false},{"name":"HDMI-A-1","focused":true}]"#;
+        assert_eq!(parse_focused_output(json), Some("HDMI-A-1".to_string()));
+        assert_eq!(parse_focused_output(br#"[{"name":"DP-1"}]"#), None);
+        assert_eq!(parse_focused_output(b"not json"), None);
     }
 
     #[test]

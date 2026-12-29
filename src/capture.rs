@@ -19,6 +19,8 @@ pub enum CaptureError {
     ProtectedOrBlackFrame(String),
     /// Recoverable transient failure (hotkey grab race, display mode switch, DXGI access lost, D-Bus busy).
     Transient(String),
+    /// The desktop portal did not answer in time. Not retried: the next attempt would hang too.
+    TimedOut(String),
     /// No supported backend or monitor was available on this system.
     BackendUnavailable(String),
 }
@@ -38,6 +40,10 @@ impl CaptureError {
     pub fn user_message(&self) -> String {
         match self {
             Self::Canceled => "Screen capture was canceled.".to_string(),
+            Self::TimedOut(detail) => format!(
+                "The desktop did not answer the screen capture request.\n{}\n\nTip: Try again, or restart `xdg-desktop-portal` if this keeps happening.",
+                detail
+            ),
             Self::PermissionDenied(detail) => {
                 #[cfg(target_os = "linux")]
                 {
@@ -98,6 +104,7 @@ impl fmt::Display for CaptureError {
             Self::PermissionDenied(msg) => write!(f, "Permission denied: {}", msg),
             Self::ProtectedOrBlackFrame(msg) => write!(f, "Protected or black frame: {}", msg),
             Self::Transient(msg) => write!(f, "Transient capture error: {}", msg),
+            Self::TimedOut(msg) => write!(f, "Capture timed out: {}", msg),
             Self::BackendUnavailable(msg) => write!(f, "Capture backend unavailable: {}", msg),
         }
     }
@@ -196,16 +203,24 @@ fn pick_x11_monitor(monitors: &[X11Monitor], cursor: Option<(i32, i32)>) -> Opti
 /// the two records only part of the screen on HiDPI desktops, so RandR is queried directly.
 #[cfg(target_os = "linux")]
 pub(crate) fn active_x11_monitor() -> Option<X11Monitor> {
-    use xcb::{randr, Xid};
-
     let (conn, screen_num) = xcb::Connection::connect(None).ok()?;
     let root = conn.get_setup().roots().nth(screen_num as usize)?.root();
+    pick_x11_monitor(&x11_monitors(&conn, root), get_cursor_pos()).cloned()
+}
+
+/// Lists the connected monitors of an X11 (or XWayland) root window in root pixels.
+#[cfg(target_os = "linux")]
+pub(crate) fn x11_monitors(conn: &xcb::Connection, root: xcb::x::Window) -> Vec<X11Monitor> {
+    use xcb::{randr, Xid};
+
     let cookie = conn.send_request(&randr::GetMonitors {
         window: root,
         get_active: true,
     });
-    let reply = conn.wait_for_reply(cookie).ok()?;
-    let monitors: Vec<X11Monitor> = reply
+    let Ok(reply) = conn.wait_for_reply(cookie) else {
+        return Vec::new();
+    };
+    reply
         .monitors()
         .filter(|m| m.width() > 0 && m.height() > 0)
         .map(|m| X11Monitor {
@@ -216,8 +231,7 @@ pub(crate) fn active_x11_monitor() -> Option<X11Monitor> {
             is_primary: m.primary(),
             output_ids: m.outputs().iter().map(|o| o.resource_id()).collect(),
         })
-        .collect();
-    pick_x11_monitor(&monitors, get_cursor_pos()).cloned()
+        .collect()
 }
 
 /// `Send`-safe raw capture result (without UI-thread `slint::Image`) for background-thread capture.
@@ -438,6 +452,10 @@ mod tests {
         let transient = CaptureError::Transient("busy".into());
         assert!(!transient.is_canceled());
         assert!(transient.is_retryable());
+
+        let timed_out = CaptureError::TimedOut("portal".into());
+        assert!(!timed_out.is_retryable());
+        assert!(timed_out.user_message().contains("portal"));
 
         let denied = CaptureError::PermissionDenied("denied".into());
         assert!(!denied.is_canceled());

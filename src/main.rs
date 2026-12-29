@@ -397,12 +397,21 @@ fn show_error_dialog_async_then(title: &str, message: &str, quit_after: bool) {
         });
 }
 
+/// Shows the hidden overlay again with its current capture, selection and annotations.
+fn reshow_overlay(overlay: &OverlayWindow) {
+    if daemon::is_overlay_active() {
+        let _ = overlay.show();
+        #[cfg(target_os = "windows")]
+        windows_platform::setup_overlay_window(overlay.window());
+    }
+}
+
 fn show_info_notification(title: &str, message: &str) {
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Frem", title, message])
-            .spawn();
+        linux_desktop::spawn_and_reap(
+            std::process::Command::new("notify-send").args(["-a", "Frem", title, message]),
+        );
     }
     #[cfg(target_os = "windows")]
     {
@@ -1259,7 +1268,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // windows never freeze or become unresponsive to the desktop compositor.
             std::thread::spawn(move || {
                 let start_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    recorder_ctrl_bg.start_with_guard(start_guard, region, fps)
+                    // Without `screen_bounds` the region is a whole monitor.
+                    let monitor_origin =
+                        screen_bounds.map_or((region.x, region.y), |(x, y, _, _)| (x, y));
+                    recorder_ctrl_bg.start_with_guard(start_guard, region, monitor_origin, fps)
                 }))
                 .unwrap_or_else(|_| Err("Recorder startup panicked.".to_string()));
 
@@ -1926,10 +1938,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match res {
                     Ok(()) => dismiss(),
                     Err(e) => {
-                        show_error_dialog_async(
-                            "Frem — Copy Failed",
-                            &format!("Could not copy image to clipboard:\n{}", e),
-                        );
+                        // Keep the capture: bring the overlay back so the user can retry or
+                        // save to a file (in --oneshot mode it was hidden before copying).
+                        let overlay_weak = overlay_weak.clone();
+                        if let Some(overlay) = overlay_weak.upgrade() {
+                            let _ = overlay.hide();
+                        }
+                        let _ = std::thread::Builder::new()
+                            .name("frem-err-dialog".into())
+                            .spawn(move || {
+                                show_error_dialog_blocking(
+                                    "Frem — Copy Failed",
+                                    &format!("Could not copy image to clipboard:\n{}", e),
+                                );
+                                let _ = overlay_weak
+                                    .upgrade_in_event_loop(|overlay| reshow_overlay(&overlay));
+                            });
                     }
                 }
             }
@@ -1999,6 +2023,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         e
                                     ),
                                 );
+                                // Keep the capture so the user can pick another location.
+                                let _ = overlay_weak_bg.upgrade_in_event_loop(move |overlay| {
+                                    save_dialog_open_bg.store(false, Ordering::SeqCst);
+                                    reshow_overlay(&overlay);
+                                });
+                                return;
                             }
                             let _ = slint::invoke_from_event_loop(move || {
                                 save_dialog_open_bg.store(false, Ordering::SeqCst);
@@ -2009,11 +2039,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // User canceled the dialog: restore the overlay with existing annotations.
                             let _ = overlay_weak_bg.upgrade_in_event_loop(move |overlay| {
                                 save_dialog_open_bg.store(false, Ordering::SeqCst);
-                                if daemon::is_overlay_active() {
-                                    let _ = overlay.show();
-                                    #[cfg(target_os = "windows")]
-                                    windows_platform::setup_overlay_window(overlay.window());
-                                }
+                                reshow_overlay(&overlay);
                             });
                         }
                     });
@@ -2709,6 +2735,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut guard = state_lock.lock();
             let Some(state) = guard.as_mut() else {
+                // `dismiss` locks the state itself, so release it first.
+                drop(guard);
                 dismiss();
                 return;
             };

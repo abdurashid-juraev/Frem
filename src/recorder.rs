@@ -750,6 +750,7 @@ impl RecorderController {
         &self,
         guard: StartGuard,
         region: RecordingRegion,
+        monitor_origin: (i32, i32),
         fps: RecordingFps,
     ) -> Result<(), String> {
         if guard.is_cancelled() {
@@ -757,7 +758,7 @@ impl RecorderController {
         }
         let aligned = region.aligned()?;
         let (out_w, out_h) = aligned.output_dimensions()?;
-        let raw_capturer = create_platform_capturer(aligned)?;
+        let raw_capturer = create_platform_capturer(aligned, monitor_origin)?;
         let capturer: Box<dyn FrameCapturer> = if raw_capturer.dimensions() != (out_w, out_h) {
             Box::new(ScaledFrameCapturer::new(raw_capturer, out_w, out_h))
         } else {
@@ -774,7 +775,7 @@ impl RecorderController {
     /// Starts recording the given physical region synchronously.
     pub fn start(&self, region: RecordingRegion, fps: RecordingFps) -> Result<(), String> {
         let guard = self.begin_starting()?;
-        self.start_with_guard(guard, region, fps)
+        self.start_with_guard(guard, region, (region.x, region.y), fps)
     }
 
     /// Starts recording with an injected [`FrameCapturer`] (used by production and tests).
@@ -1402,9 +1403,12 @@ pub(crate) fn draw_cursor_arrow(rgba: &mut [u8], width: u32, height: u32, cx: i3
 // ============================================================================
 
 #[cfg(target_os = "linux")]
-fn create_platform_capturer(region: RecordingRegion) -> Result<Box<dyn FrameCapturer>, String> {
+fn create_platform_capturer(
+    region: RecordingRegion,
+    monitor_origin: (i32, i32),
+) -> Result<Box<dyn FrameCapturer>, String> {
     if crate::linux_desktop::is_wayland_session() {
-        let cap = crate::wayland_recorder::WaylandPipeWireCapturer::new(region)?;
+        let cap = crate::wayland_recorder::WaylandPipeWireCapturer::new(region, monitor_origin)?;
         return Ok(Box::new(cap));
     }
     let cap = linux_x11::X11RegionCapturer::new(region)?;
@@ -1412,13 +1416,19 @@ fn create_platform_capturer(region: RecordingRegion) -> Result<Box<dyn FrameCapt
 }
 
 #[cfg(target_os = "windows")]
-fn create_platform_capturer(region: RecordingRegion) -> Result<Box<dyn FrameCapturer>, String> {
+fn create_platform_capturer(
+    region: RecordingRegion,
+    _monitor_origin: (i32, i32),
+) -> Result<Box<dyn FrameCapturer>, String> {
     let cap = crate::windows_capture::HybridWinRegionCapturer::new(region)?;
     Ok(Box::new(cap))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn create_platform_capturer(_region: RecordingRegion) -> Result<Box<dyn FrameCapturer>, String> {
+fn create_platform_capturer(
+    _region: RecordingRegion,
+    _monitor_origin: (i32, i32),
+) -> Result<Box<dyn FrameCapturer>, String> {
     Err("Screen recording is not yet supported on this operating system.".to_string())
 }
 

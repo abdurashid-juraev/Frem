@@ -1,4 +1,5 @@
 use image::{DynamicImage, ImageFormat, RgbaImage};
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -434,18 +435,21 @@ pub struct UserConfig {
     pub recording_fps: u32,
     pub ask_save_video_dialog: bool,
     pub dim_outside_while_recording: bool,
-    pub wayland_restore_token: Option<String>,
+    /// ScreenCast portal tokens keyed by monitor origin (`"x,y"`). Each token silently
+    /// re-shares one specific monitor, so it must not be used for another one.
+    pub wayland_restore_tokens: BTreeMap<String, String>,
 }
 
 impl Default for UserConfig {
     fn default() -> Self {
         Self {
-            auto_update_check: true,
+            // Opt-in: the README promises no network requests unless the user enables them.
+            auto_update_check: false,
             hotkey_conflict_warned: false,
             recording_fps: 30,
             ask_save_video_dialog: false,
             dim_outside_while_recording: true,
-            wayland_restore_token: None,
+            wayland_restore_tokens: BTreeMap::new(),
         }
     }
 }
@@ -481,13 +485,17 @@ pub fn parse_user_config(raw: &str) -> UserConfig {
         {
             cfg.dim_outside_while_recording = v;
         }
-        if let Some(tok) = val
-            .get("wayland_restore_token")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some(tokens) = val
+            .get("wayland_restore_tokens")
+            .and_then(|v| v.as_object())
         {
-            cfg.wayland_restore_token = Some(tok.to_string());
+            cfg.wayland_restore_tokens = tokens
+                .iter()
+                .filter_map(|(monitor, tok)| {
+                    let tok = tok.as_str()?.trim();
+                    (!tok.is_empty()).then(|| (monitor.clone(), tok.to_string()))
+                })
+                .collect();
         }
     }
     cfg
@@ -501,7 +509,7 @@ pub fn serialize_user_config(cfg: &UserConfig) -> String {
         "recording_fps": cfg.recording_fps,
         "ask_save_video_dialog": cfg.ask_save_video_dialog,
         "dim_outside_while_recording": cfg.dim_outside_while_recording,
-        "wayland_restore_token": cfg.wayland_restore_token,
+        "wayland_restore_tokens": cfg.wayland_restore_tokens,
     }))
     .unwrap_or_else(|_| "{}".to_string())
 }
@@ -676,7 +684,7 @@ mod tests {
     #[test]
     fn test_user_config_roundtrip_and_defaults() {
         let def = UserConfig::default();
-        assert!(def.auto_update_check);
+        assert!(!def.auto_update_check);
         assert!(!def.hotkey_conflict_warned);
         assert!(def.dim_outside_while_recording);
 
@@ -684,12 +692,15 @@ mod tests {
         assert_eq!(parsed_invalid, def);
 
         let custom = UserConfig {
-            auto_update_check: false,
+            auto_update_check: true,
             hotkey_conflict_warned: true,
             recording_fps: 60,
             ask_save_video_dialog: true,
             dim_outside_while_recording: false,
-            wayland_restore_token: Some("tok-123".to_string()),
+            wayland_restore_tokens: BTreeMap::from([
+                ("0,0".to_string(), "tok-123".to_string()),
+                ("1920,0".to_string(), "tok-456".to_string()),
+            ]),
         };
         let raw = serialize_user_config(&custom);
         assert_eq!(parse_user_config(&raw), custom);
@@ -729,7 +740,8 @@ mod tests {
         let p3 = cfg_path.clone();
         let t3 = std::thread::spawn(move || {
             update_user_config_at(&p3, |c| {
-                c.wayland_restore_token = Some("token-abc".to_string());
+                c.wayland_restore_tokens
+                    .insert("0,0".to_string(), "token-abc".to_string());
             })
             .unwrap();
         });
@@ -742,7 +754,10 @@ mod tests {
         assert_eq!(final_cfg.recording_fps, 60);
         assert!(final_cfg.ask_save_video_dialog);
         assert_eq!(
-            final_cfg.wayland_restore_token.as_deref(),
+            final_cfg
+                .wayland_restore_tokens
+                .get("0,0")
+                .map(String::as_str),
             Some("token-abc")
         );
 
