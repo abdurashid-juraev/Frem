@@ -150,6 +150,74 @@ pub fn set_update_callback<F: Fn() + Send + Sync + 'static>(cb: F) {
     *UPDATE_CALLBACK.lock() = Some(Arc::new(cb));
 }
 
+/// IPC commands received before the UI callbacks are registered.
+///
+/// The IPC endpoint is bound very early in startup (single-instance check), long before
+/// `main` finishes creating the overlay. A client that just spawned the daemon connects in
+/// that window, so its command is held here and replayed by [`mark_ready`].
+struct DeferredCommands {
+    ready: bool,
+    pending: Vec<IpcCommand>,
+}
+
+const MAX_DEFERRED_COMMANDS: usize = 8;
+
+impl DeferredCommands {
+    const fn new() -> Self {
+        Self {
+            ready: false,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if `cmd` should run now; otherwise it was queued (or dropped as a repeat).
+    fn accept(&mut self, cmd: IpcCommand) -> bool {
+        if self.ready {
+            return true;
+        }
+        if self.pending.last() != Some(&cmd) && self.pending.len() < MAX_DEFERRED_COMMANDS {
+            self.pending.push(cmd);
+        }
+        false
+    }
+
+    fn release(&mut self) -> Vec<IpcCommand> {
+        self.ready = true;
+        std::mem::take(&mut self.pending)
+    }
+}
+
+static DEFERRED_COMMANDS: Mutex<DeferredCommands> = Mutex::new(DeferredCommands::new());
+
+fn run_ipc_command(cmd: IpcCommand) {
+    match cmd {
+        IpcCommand::CaptureArea => trigger_capture(),
+        IpcCommand::CaptureFull => trigger_full_capture(),
+        IpcCommand::RecordArea => trigger_record_area(),
+        IpcCommand::RecordFull => trigger_record_full(),
+        IpcCommand::RecordPause => trigger_record_pause(),
+        IpcCommand::RecordStop => trigger_record_stop(),
+        IpcCommand::RecordCancel => trigger_record_cancel(),
+        IpcCommand::Quit => trigger_quit(),
+        IpcCommand::Ping => {}
+    }
+}
+
+fn dispatch_ipc_command(cmd: IpcCommand) {
+    if DEFERRED_COMMANDS.lock().accept(cmd) {
+        run_ipc_command(cmd);
+    }
+}
+
+/// Marks startup as complete and replays IPC commands that arrived before the callbacks
+/// were registered. Call once, after every `set_*_callback`, right before the event loop.
+pub fn mark_ready() {
+    let pending = DEFERRED_COMMANDS.lock().release();
+    for cmd in pending {
+        run_ipc_command(cmd);
+    }
+}
+
 fn invoke_guarded(cb: Option<DaemonCallback>) {
     if let Some(cb) = cb {
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -537,23 +605,9 @@ pub fn check_or_signal_existing_instance_at(
         return DaemonInitResult::AlreadyRunningSignaled;
     }
 
-    let make_handler = || {
-        |ipc_cmd| match ipc_cmd {
-            IpcCommand::CaptureArea => trigger_capture(),
-            IpcCommand::CaptureFull => trigger_full_capture(),
-            IpcCommand::RecordArea => trigger_record_area(),
-            IpcCommand::RecordFull => trigger_record_full(),
-            IpcCommand::RecordPause => trigger_record_pause(),
-            IpcCommand::RecordStop => trigger_record_stop(),
-            IpcCommand::RecordCancel => trigger_record_cancel(),
-            IpcCommand::Quit => trigger_quit(),
-            IpcCommand::Ping => {}
-        }
-    };
-
     let mut last_err = String::new();
     for attempt in 0..3 {
-        match bind_ipc_listener_at(endpoint, make_handler()) {
+        match bind_ipc_listener_at(endpoint, dispatch_ipc_command) {
             Ok(_handle) => {
                 if let Some(ref unix_path) = endpoint.unix_path {
                     *BOUND_UNIX_SOCKET.lock() = Some(unix_path.clone());
@@ -1627,6 +1681,21 @@ mod tests {
         assert!(parse_ipc_command("UNKNOWN_CMD\n").is_err());
         let too_long = "A".repeat(65);
         assert!(parse_ipc_command(&too_long).is_err());
+    }
+
+    #[test]
+    fn test_commands_before_ready_are_deferred_then_released_in_order() {
+        let mut deferred = DeferredCommands::new();
+        assert!(!deferred.accept(IpcCommand::CaptureArea));
+        // Client retries must not queue the same capture twice.
+        assert!(!deferred.accept(IpcCommand::CaptureArea));
+        assert!(!deferred.accept(IpcCommand::Quit));
+        assert_eq!(
+            deferred.release(),
+            vec![IpcCommand::CaptureArea, IpcCommand::Quit]
+        );
+        assert!(deferred.accept(IpcCommand::CaptureFull));
+        assert!(deferred.release().is_empty());
     }
 
     #[test]

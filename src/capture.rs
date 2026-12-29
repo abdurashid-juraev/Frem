@@ -161,6 +161,65 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
+/// Monitor bounds in physical X11 root-window pixels, as reported by RandR.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct X11Monitor {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+    pub output_ids: Vec<u32>,
+}
+
+/// Picks the monitor under the cursor, then the primary one, then the first one.
+#[cfg(any(target_os = "linux", test))]
+fn pick_x11_monitor(monitors: &[X11Monitor], cursor: Option<(i32, i32)>) -> Option<&X11Monitor> {
+    cursor
+        .and_then(|(cx, cy)| {
+            monitors.iter().find(|m| {
+                cx >= m.x
+                    && cy >= m.y
+                    && cx < m.x.saturating_add(m.width as i32)
+                    && cy < m.y.saturating_add(m.height as i32)
+            })
+        })
+        .or_else(|| monitors.iter().find(|m| m.is_primary))
+        .or_else(|| monitors.first())
+}
+
+/// Returns the active monitor on an X11 session in physical pixels.
+///
+/// `xcap::Monitor` divides its geometry by the `Xft.dpi` scale factor, whereas the cursor
+/// position, window placement and region capture all use physical root coordinates. Mixing
+/// the two records only part of the screen on HiDPI desktops, so RandR is queried directly.
+#[cfg(target_os = "linux")]
+pub(crate) fn active_x11_monitor() -> Option<X11Monitor> {
+    use xcb::{randr, Xid};
+
+    let (conn, screen_num) = xcb::Connection::connect(None).ok()?;
+    let root = conn.get_setup().roots().nth(screen_num as usize)?.root();
+    let cookie = conn.send_request(&randr::GetMonitors {
+        window: root,
+        get_active: true,
+    });
+    let reply = conn.wait_for_reply(cookie).ok()?;
+    let monitors: Vec<X11Monitor> = reply
+        .monitors()
+        .filter(|m| m.width() > 0 && m.height() > 0)
+        .map(|m| X11Monitor {
+            x: i32::from(m.x()),
+            y: i32::from(m.y()),
+            width: u32::from(m.width()),
+            height: u32::from(m.height()),
+            is_primary: m.primary(),
+            output_ids: m.outputs().iter().map(|o| o.resource_id()).collect(),
+        })
+        .collect();
+    pick_x11_monitor(&monitors, get_cursor_pos()).cloned()
+}
+
 /// `Send`-safe raw capture result (without UI-thread `slint::Image`) for background-thread capture.
 pub struct RawCapturedFrame {
     pub raw_image: RgbaImage,
@@ -243,18 +302,30 @@ fn capture_xcap_screen() -> Result<RawCapturedFrame, CaptureError> {
         ));
     }
 
+    // Select the monitor in physical pixels and look up its xcap handle by RandR output id.
+    #[cfg(target_os = "linux")]
+    let physical = active_x11_monitor().and_then(|p| {
+        let handle = monitors.iter().find(|m| p.output_ids.contains(&m.id()))?;
+        Some((handle.clone(), p.x, p.y))
+    });
+    #[cfg(not(target_os = "linux"))]
+    let physical: Option<(Monitor, i32, i32)> = None;
+
     // Try monitor under the cursor first; fallback to primary monitor; then first available
     let cursor_pos = get_cursor_pos();
-    let monitor = cursor_pos
-        .and_then(|(cx, cy)| Monitor::from_point(cx, cy).ok())
+    let monitor = physical
+        .as_ref()
+        .map(|(handle, _, _)| handle.clone())
+        .or_else(|| cursor_pos.and_then(|(cx, cy)| Monitor::from_point(cx, cy).ok()))
         .or_else(|| monitors.iter().find(|m| m.is_primary()).cloned())
         .or_else(|| monitors.first().cloned())
         .ok_or_else(|| {
             CaptureError::BackendUnavailable("Failed to select active monitor.".to_string())
         })?;
 
-    let x = monitor.x();
-    let y = monitor.y();
+    let (x, y) = physical
+        .map(|(_, px, py)| (px, py))
+        .unwrap_or_else(|| (monitor.x(), monitor.y()));
     let raw_image = monitor
         .capture_image()
         .map_err(|e| CaptureError::Transient(format!("X11 monitor capture failed: {}", e)))?;
@@ -322,6 +393,29 @@ pub fn rgba_to_slint_image(rgba: &RgbaImage) -> Image {
 mod tests {
     use super::*;
     use image::Rgba;
+
+    #[test]
+    fn test_pick_x11_monitor_uses_physical_coordinates() {
+        // Two 4K monitors on a 2x (Xft.dpi = 192) desktop, second one primary.
+        let mon = |x: i32, is_primary: bool, id: u32| X11Monitor {
+            x,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            is_primary,
+            output_ids: vec![id],
+        };
+        let monitors = [mon(0, false, 1), mon(3840, true, 2)];
+        let id = |cursor| pick_x11_monitor(&monitors, cursor).map(|m| m.output_ids[0]);
+
+        // (3000, 1500) is on the first monitor; divided-by-scale bounds would miss it.
+        assert_eq!(id(Some((3000, 1500))), Some(1));
+        assert_eq!(id(Some((3840, 0))), Some(2));
+        // Unknown cursor or a cursor in a dead zone falls back to the primary monitor.
+        assert_eq!(id(None), Some(2));
+        assert_eq!(id(Some((100, 5000))), Some(2));
+        assert_eq!(pick_x11_monitor(&[], Some((0, 0))), None);
+    }
 
     #[test]
     fn test_is_all_black_frame() {

@@ -1026,8 +1026,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 ),
                                             );
                                         }
-                                        Err(_) => {
-                                            let _ = std::fs::remove_file(&summary.temp_path);
+                                        Err(e) => {
+                                            // Keep temp_path intact so user never loses their recording.
+                                            show_error_dialog_blocking(
+                                                "Frem — Save Recording Failed",
+                                                &format!(
+                                                    "{}\n\nTemporary recording preserved at:\n{}",
+                                                    e,
+                                                    summary.temp_path.display()
+                                                ),
+                                            );
                                         }
                                     }
                                 }
@@ -2850,6 +2858,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         println!("Frem: Running silently in daemon mode.");
+        // Replay commands (e.g. the first `frem --area`) received while starting up.
+        daemon::mark_ready();
     }
 
     // Keep daemon alive on both Windows and Linux until explicit Quit.

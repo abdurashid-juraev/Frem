@@ -786,8 +786,16 @@ fn maybe_crop_portal_monitor(full_img: RgbaImage) -> RawCapturedFrame {
     if let Ok(monitors) = xcap::Monitor::all() {
         if monitors.len() > 1 {
             let cursor_pos = get_cursor_pos();
-            let chosen = cursor_pos
-                .and_then(|(cx, cy)| xcap::Monitor::from_point(cx, cy).ok())
+            // xcap geometry is divided by the scale factor while the cursor is physical, so
+            // match the monitor by RandR output id first.
+            let chosen = crate::capture::active_x11_monitor()
+                .and_then(|p| {
+                    monitors
+                        .iter()
+                        .find(|m| p.output_ids.contains(&m.id()))
+                        .cloned()
+                })
+                .or_else(|| cursor_pos.and_then(|(cx, cy)| xcap::Monitor::from_point(cx, cy).ok()))
                 .or_else(|| monitors.iter().find(|m| m.is_primary()).cloned())
                 .or_else(|| monitors.first().cloned());
 

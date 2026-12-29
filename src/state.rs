@@ -376,10 +376,15 @@ impl AppState {
 
     /// Commits an annotation to history (capped at MAX_HISTORY_LEN), clears redo stack,
     /// and directly updates the cached composited buffer.
+    ///
+    /// Annotations that fall off the capped undo history are flattened into `raw_base`, so a
+    /// later undo rebuild still contains them (otherwise an old Redact would silently vanish
+    /// and expose the content underneath).
     pub fn commit_annotation(&mut self, ann: Annotation) {
         self.redo_stack.clear();
-        if self.annotations.len() >= config::MAX_HISTORY_LEN {
-            self.annotations.remove(0);
+        while self.annotations.len() >= config::MAX_HISTORY_LEN {
+            let oldest = self.annotations.remove(0);
+            oldest.apply(&mut self.raw_base);
         }
         let composited = self.ensure_composited();
         ann.apply(composited);
@@ -731,6 +736,41 @@ mod tests {
         let crop = state.get_final_crop().expect("should produce crop");
         for pixel in crop.pixels() {
             assert_eq!(pixel[3], 255, "all cropped pixels must have alpha=255");
+        }
+    }
+
+    #[test]
+    fn test_redaction_survives_history_cap_and_undo() {
+        let mut frame = create_dummy_frame(120, 120);
+        let secret = image::Rgba([12, 200, 34, 255]);
+        frame.raw_image.put_pixel(20, 20, secret);
+        let mut state = AppState::new(frame);
+        state.selection.set_bounds(0, 0, 120, 120);
+
+        state.commit_annotation(Annotation::Redact {
+            x: 10,
+            y: 10,
+            w: 30,
+            h: 30,
+            block_size: 12,
+            solid_color: Some([0, 0, 0, 255]),
+        });
+        for i in 0..config::MAX_HISTORY_LEN as i32 {
+            state.commit_annotation(Annotation::Line {
+                start: (i, 90),
+                end: (i + 5, 100),
+                color: [229, 57, 53, 255],
+                thickness: 2,
+            });
+        }
+
+        // Undo the entire remaining history: the redacted pixel must never come back.
+        loop {
+            let crop = state.get_final_crop().expect("crop");
+            assert_eq!(*crop.get_pixel(20, 20), image::Rgba([0, 0, 0, 255]));
+            if !state.undo() {
+                break;
+            }
         }
     }
 
